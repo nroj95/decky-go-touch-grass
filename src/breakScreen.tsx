@@ -36,7 +36,7 @@
 import { Focusable, GamepadButton, Navigation } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { endBreak, getState, startBreak, type Background, type Settings } from "./backend";
+import { endBreak, getCustomImage, getState, startBreak, type Background, type Settings } from "./backend";
 
 export const BREAK_ROUTE = "/go-touch-grass/break";
 const HOLD_MS = 2000;
@@ -61,7 +61,7 @@ const TIPS: { icon: string; text: string }[] = [
   { icon: "🌱", text: "Step outside for a moment. Actual grass optional." },
 ];
 
-const BACKGROUNDS: Record<Exclude<Background, "game">, string> = {
+const BACKGROUNDS: Record<Exclude<Background, "game" | "custom">, string> = {
   night: "linear-gradient(160deg, #0b1026 0%, #1b2a4a 55%, #0e1a2b 100%)",
   sunset: "linear-gradient(160deg, #2b1055 0%, #7a2a6b 50%, #c8643a 100%)",
   forest: "linear-gradient(160deg, #0a1d12 0%, #1d4a2b 55%, #0d2717 100%)",
@@ -135,20 +135,39 @@ function mmss(ms: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-/** The background CSS, falling back to Night when the game has no art. */
-function useBackground(choice: Background | undefined, appId: number): string {
-  const [art, setArt] = useState<string | null>(null);
+const DARKEN = "linear-gradient(rgba(5, 8, 16, 0.62), rgba(5, 8, 16, 0.78))"; // keeps text readable on images
+let customImageCache: { path: string; url: string } | null = null; // the chosen image, as a data: URL
+
+/** The image URL for "game" (the game's library hero) or "custom" (the chosen file); null otherwise. */
+async function imageUrl(choice: Background | undefined, appId: number, customPath: string): Promise<string | null> {
+  if (choice === "game") return appId ? `/assets/${appId}/library_hero.jpg` : null;
+  if (choice !== "custom" || !customPath) return null;
+  if (customImageCache?.path !== customPath) {
+    const url = await getCustomImage(); // the break page can't read local files itself
+    if (!url) return null;
+    customImageCache = { path: customPath, url };
+  }
+  return customImageCache.url;
+}
+
+/** The background CSS; an image that is missing or fails to load falls back to Night. */
+function useBackground(choice: Background | undefined, appId: number, customPath: string): string {
+  const [image, setImage] = useState<string | null>(null);
   useEffect(() => {
-    if (choice !== "game" || !appId) return setArt(null);
-    const url = `/assets/${appId}/library_hero.jpg`;
-    const img = new Image();
-    img.onload = () => setArt(url);
-    img.onerror = () => setArt(null);
-    img.src = url;
-  }, [choice, appId]);
-  if (choice === "game" && art)
-    return `linear-gradient(rgba(5, 8, 16, 0.62), rgba(5, 8, 16, 0.78)), url("${art}") center / cover no-repeat`;
-  return BACKGROUNDS[choice && choice !== "game" ? choice : "night"];
+    let current = true;
+    setImage(null);
+    void imageUrl(choice, appId, customPath).then((url) => {
+      if (!url || !current) return;
+      const img = new Image();
+      img.onload = () => current && setImage(url);
+      img.src = url;
+    });
+    return () => {
+      current = false;
+    };
+  }, [choice, appId, customPath]);
+  if (image) return `${DARKEN}, url("${image}") center / cover no-repeat`;
+  return BACKGROUNDS[choice && choice !== "game" && choice !== "custom" ? choice : "night"];
 }
 
 // --- the page ---
@@ -166,7 +185,7 @@ export function BreakScreen() {
   const navRef = useRef<any>(null); // Steam's navigation node of the page
   const anchor = useRef<HTMLDivElement>(null); // in the route: tells which window the page renders in
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
-  const background = useBackground(settings?.background, session.appId);
+  const background = useBackground(settings?.background, session.appId, settings?.custom_image ?? "");
 
   const done = endAt !== null && now >= endAt;
   const doneRef = useRef(false);

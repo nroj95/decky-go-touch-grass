@@ -8,23 +8,30 @@
  *   store): on load and every STEAM_SYNC_MS, when they changed;
  * - opens the break screen (breakScreen.tsx) when a break is due and the Steam button opens the
  *   Steam menu, when the game is quit, at once when no game runs, or from "Start break now";
- * - renders the panel: what's next, snooze, start a break, the settings, and how breaks are detected.
+ * - renders the panel: what's next, snooze, start a break, the running game's break-screen exception, the
+ *   settings (incl. a custom background image via Decky's file picker), "Why?" notes with their sources, and
+ *   how breaks are detected.
  * The "…" Quick Access menu never opens the break screen (people open it mid-match for brightness etc.).
  */
 import {
   ButtonItem,
+  ConfirmModal,
   DropdownItem,
+  Focusable,
   PanelSection,
   PanelSectionRow,
   SliderField,
   ToggleField,
+  showModal,
   staticClasses,
 } from "@decky/ui";
-import { addEventListener, definePlugin, removeEventListener, routerHook, toaster } from "@decky/api";
-import type { ToastData } from "@decky/api";
+import { addEventListener, definePlugin, openFilePicker, removeEventListener, routerHook, toaster } from "@decky/api";
+import type { FileSelectionType, ToastData } from "@decky/api";
 import {
   endBreak,
+  getImageFolder,
   getState,
+  setGameBreakScreen,
   setSetting,
   setSteamInfo,
   snooze,
@@ -38,7 +45,7 @@ import {
   type SteamInfo,
 } from "./backend";
 import { BREAK_ROUTE, BreakScreen, isBreakScreenOpen, openBreakScreen } from "./breakScreen";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { FaEye, FaSeedling } from "react-icons/fa";
 
 const TOAST_MS = 8000;
@@ -47,11 +54,22 @@ const SNOOZE_MIN = 15;
 const WATCH_MS = 250;
 const MENU_STEAM = 1; // Steam's open side menu: 0 none, 1 Steam menu, 2 "…" Quick Access
 
-/** The latest backend state, kept current for the triggers (the panel keeps its own copy). */
+/** The latest backend state and settings, kept current for the triggers (the panel keeps its own copy). */
 let latestState: State | null = null;
+let latestSettings: Settings | null = null;
 
 function runningAppId(): number {
   return Number((window as any).SteamUIStore?.MainRunningAppID) || 0;
+}
+
+function runningAppName(): string {
+  return (window as any).SteamUIStore?.MainRunningApp?.display_name || "This game";
+}
+
+/** Whether the Steam button may open the break screen in the running game (its per-game exception). */
+function breakScreenAllowedHere(): boolean {
+  const app = runningAppId();
+  return !app || !(latestSettings?.no_break_screen_games ?? []).includes(app);
 }
 
 function openSideMenu(): number {
@@ -96,11 +114,16 @@ function showReminder(r: Reminder) {
   const isBreak = r.kind === "break";
   if (isBreak && !runningAppId()) return openBreakScreen(); // nothing to interrupt: the break starts now
   // one line: Steam cuts longer toast text off
+  const viaSteam = breakScreenAllowedHere(); // else this game has no break screen: just the reminder
   const body = !isBreak
     ? "Look far away for 20 seconds."
     : r.followup
-      ? "Still due: press Steam to start."
-      : `${r.break_min}-min break: press Steam to start.`;
+      ? viaSteam
+        ? "Still due: press Steam to start."
+        : `Your ${r.break_min}-min break is still due.`
+      : viaSteam
+        ? `${r.break_min}-min break: press Steam to start.`
+        : `${r.break_min}-min break due.`;
   const toast: ToastData & { [SILENT_FLAG]: boolean } = {
     title: isBreak ? "Go touch grass" : "Eye break",
     body,
@@ -157,6 +180,168 @@ function detectionText(st: State, breakMin: number): { rule: string; how: string
 }
 
 const small = { fontSize: "12px", lineHeight: "16px" };
+
+// Each claim checked against its source; strengths and limits are stated in the text itself.
+const WHY = [
+  {
+    title: "Movement breaks",
+    text:
+      "Sitting still for long keeps blood sugar higher after meals. In short studies, a few minutes of light " +
+      "walking every 20–30 minutes helped. The default here is 45 minutes as a compromise for gaming: set it " +
+      "lower if you can.",
+    source: "Dunstan et al., Diabetes Care (2012)",
+  },
+  {
+    title: "Moving more overall",
+    text:
+      "In data from a million people, about 60–75 minutes of moderate activity a day offset the higher risk of " +
+      "early death that comes with a lot of sitting. Observational, mostly people over 45.",
+    source: "Ekelund et al., The Lancet (2016)",
+  },
+  {
+    title: "Your neck",
+    text:
+      "Looking down at a handheld puts much more load on your neck: a computer model estimated about 5 kg with " +
+      "the head upright and about 27 kg at a 60° tilt. A model, not measurements on people, but a reason to " +
+      "look up and stretch.",
+    source: "Hansraj, Surgical Technology International (2014)",
+  },
+  {
+    title: "Eye breaks",
+    text:
+      "Focusing up close keeps the focusing muscles in your eyes tense, and concentrating can make you blink " +
+      "less or less fully, so eyes get tired and dry. In a 2022 study, short breaks to look far away eased eye " +
+      "strain, but only while people kept doing it.",
+    source: "Talens-Estarelles et al., Contact Lens & Anterior Eye (2022); Chu & Rosenfield, Optom Vis Sci (2014)",
+  },
+  {
+    title: "Actual grass",
+    text:
+      "For children, time outdoors protects their eyes: 40 extra minutes outside each school day lowered new " +
+      "short-sightedness over three years from 40% to 30% of children.",
+    source: "He et al., JAMA (2015)",
+  },
+];
+const note = { fontSize: "0.8em", opacity: 0.7 };
+
+/**
+ * One focusable block of the "Why breaks?" text: the D-pad steps through them and the text scrolls along.
+ * Measured in the dialog: a Focusable without an action can't take focus (TakeFocus() returned false), and
+ * autoFocus loses against the dialog's own button, so the first block takes the focus right after mounting.
+ */
+function WhyBlock({ first, children }: { first?: boolean; children: ReactNode }) {
+  const [focused, setFocused] = useState(false);
+  const navRef = useRef<any>(null);
+  useEffect(() => {
+    if (!first) return;
+    const timer = setTimeout(() => navRef.current?.TakeFocus?.(), 50);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    <Focusable
+      {...({ navRef } as object)}
+      onActivate={() => {}}
+      noFocusRing
+      onGamepadFocus={() => setFocused(true)}
+      onGamepadBlur={() => setFocused(false)}
+      style={{
+        padding: "6px 8px",
+        marginBottom: "4px",
+        borderRadius: "4px",
+        background: focused ? "rgba(255, 255, 255, 0.07)" : "transparent",
+      }}
+    >
+      {children}
+    </Focusable>
+  );
+}
+
+const DIALOG_BG = "14, 20, 27"; // Steam's dialog background (measured), for fades that blend into it
+const SPACER_PX = 24;
+
+/**
+ * A scrolling text area that shows when there is more: the text fades out at an edge with more beyond it,
+ * and "▼ More" sits at the bottom until the end is reached.
+ */
+function ScrollArea({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState({ up: false, down: false });
+  const update = () => {
+    const el = ref.current;
+    if (!el) return;
+    const up = el.scrollTop > 4;
+    const down = el.scrollTop + el.clientHeight < el.scrollHeight - SPACER_PX - 4; // only the spacer left: done
+    setMore((old) => (old.up === up && old.down === down ? old : { up, down }));
+  };
+  useEffect(() => {
+    update();
+    const timer = setTimeout(update, 150); // after fonts and layout settled
+    return () => clearTimeout(timer);
+  }, []);
+  const edge = { position: "absolute" as const, left: 0, right: 0, pointerEvents: "none" as const };
+  return (
+    <div style={{ position: "relative" }}>
+      <div ref={ref} onScroll={update} style={{ maxHeight: "55vh", overflowY: "auto", fontSize: "0.9em", lineHeight: "1.35" }}>
+        {children}
+        <div style={{ height: `${SPACER_PX}px` }} /* room so the bottom fade never covers the last lines */ />
+      </div>
+      {more.up && (
+        <div style={{ ...edge, top: 0, height: "28px", background: `linear-gradient(rgb(${DIALOG_BG}), rgba(${DIALOG_BG}, 0))` }} />
+      )}
+      {more.down && (
+        <div
+          style={{
+            ...edge,
+            bottom: 0,
+            height: "48px",
+            background: `linear-gradient(rgba(${DIALOG_BG}, 0), rgb(${DIALOG_BG}) 75%)`,
+            display: "flex",
+            alignItems: "flex-end",
+            justifyContent: "center",
+            fontSize: "0.75em",
+            opacity: 0.85,
+          }}
+        >
+          ▼ More
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The text scrolls inside the dialog (max 55% of the screen), so the dialog always fits: a version that
+ * didn't opened scrolled down to its Close button with the title cut off. The first block takes the focus,
+ * so it opens at the top (measured: title visible, scrollTop 0, focus on the first block).
+ */
+function showWhy() {
+  showModal(
+    <ConfirmModal
+      strTitle="Why breaks?"
+      strDescription={
+        <>
+          <ScrollArea>
+          {WHY.map((why, i) => (
+            <WhyBlock key={why.title} first={i === 0}>
+              <b>{why.title}</b>
+              <div>{why.text}</div>
+              <div style={{ ...note, marginTop: "2px" }}>{why.source}</div>
+            </WhyBlock>
+          ))}
+          </ScrollArea>
+          {/* outside the scrolling text: always readable (inside, the focus could skip to Close before it) */}
+          <div style={{ ...note, marginTop: "8px" }}>Short-term studies. General wellness advice, not medical advice.</div>
+        </>
+      }
+      strOKButtonText="Close"
+      bAlertDialog
+    />,
+  );
+}
+
+function fileName(path: string): string {
+  return path.split("/").pop() || path;
+}
 
 function Content() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -233,6 +418,24 @@ function Content() {
         )}
       </PanelSection>
 
+      {runningAppId() > 0 && (
+        <PanelSection title={runningAppName()}>
+          <PanelSectionRow>
+            <ToggleField
+              label="Break screen on Steam button"
+              description="Off: only reminders in this game. Quitting it still opens the break screen."
+              checked={!settings.no_break_screen_games.includes(runningAppId())}
+              onChange={(show) =>
+                void setGameBreakScreen(runningAppId(), show).then((r) => {
+                  setSettings(r.settings);
+                  setState(r.state);
+                })
+              }
+            />
+          </PanelSectionRow>
+        </PanelSection>
+      )}
+
       <PanelSection title="Breaks">
         <PanelSectionRow>
           <SliderField
@@ -293,11 +496,35 @@ function Content() {
               { data: "forest", label: "Forest" },
               { data: "ocean", label: "Ocean" },
               { data: "game", label: "Current game's art" },
+              { data: "custom", label: "Custom image" },
             ]}
             selectedOption={settings.background}
             onChange={(o) => change("background")(o.data as Background)}
           />
         </PanelSectionRow>
+        {settings.background === "custom" && (
+          <>
+            <PanelSectionRow>
+              <div style={small}>{settings.custom_image ? fileName(settings.custom_image) : "No image chosen yet."}</div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={() =>
+                  // starts in Steam's screenshots (the running game's if it has any): a hidden folder otherwise
+                  void getImageFolder(runningAppId())
+                    .then((folder) => openFilePicker(0 as FileSelectionType, folder, true, true, undefined, ["jpg", "jpeg", "png", "webp"]))
+                    .then(
+                      (picked) => change("custom_image")(picked.realpath || picked.path),
+                      () => {}, // cancelled
+                    )
+                }
+              >
+                {settings.custom_image ? "Choose another image" : "Choose image"}
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
+        )}
         <PanelSectionRow>
           <ToggleField
             label="Sound when the break is over"
@@ -361,6 +588,14 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
+
+      <PanelSection>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={showWhy}>
+            Why breaks?
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
     </>
   );
 }
@@ -376,8 +611,8 @@ function watchTriggers(): () => void {
     const newMenu = openSideMenu();
     const newApp = runningAppId();
     const due = !!latestState?.break_pending && !latestState.on_break_screen && !isBreakScreenOpen();
-    if (due && newMenu === MENU_STEAM && menu !== MENU_STEAM) openBreakScreen();
-    else if (due && app && !newApp) openBreakScreen(app); // quit the game: show its art
+    if (due && newMenu === MENU_STEAM && menu !== MENU_STEAM && breakScreenAllowedHere()) openBreakScreen();
+    else if (due && app && !newApp) openBreakScreen(app); // quit the game (exception or not): show its art
     menu = newMenu;
     app = newApp;
   }, WATCH_MS);
@@ -388,7 +623,9 @@ export default definePlugin(() => {
   const uninstallSilentToasts = installSilentToasts();
   routerHook.addRoute(BREAK_ROUTE, BreakScreen, { exact: true });
   const onState = addEventListener<[State]>("state", (s) => (latestState = s));
-  void getState().then(({ state }) => {
+  const onSettings = addEventListener<[Settings]>("settings", (s) => (latestSettings = s));
+  void getState().then(({ settings, state }) => {
+    latestSettings = settings;
     latestState = state;
     // no break screen can be open while the plugin loads (e.g. after a Steam restart): tell the backend
     if (state.on_break_screen && !isBreakScreenOpen()) void endBreak(false).then((s) => (latestState = s));
@@ -415,6 +652,7 @@ export default definePlugin(() => {
     onDismount() {
       removeEventListener("reminder", onReminder);
       removeEventListener("state", onState);
+      removeEventListener("settings", onSettings);
       stopWatching();
       routerHook.removeRoute(BREAK_ROUTE);
       clearInterval(steamTimer);

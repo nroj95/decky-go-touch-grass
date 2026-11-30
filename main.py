@@ -35,18 +35,21 @@ The frontend reads the screensaver delays from Steam's settings and sends them (
 since only it can see Steam's settings store. The backend picks the battery or plugged-in delay by
 the current power source.
 
-Events to the frontend: "reminder" {kind: "break"|"eye", followup, break_min, sound}, "state" (panel).
+Events to the frontend: "reminder" {kind: "break"|"eye", followup, break_min, sound}, "state" (panel),
+  "settings" (after any change, so the break-screen triggers know the per-game exceptions).
 The break screen (frontend) reports start_break() / end_break(completed): while it is open no
 reminders fire; finishing it (dismissed after the countdown) is a break, and the timers restart at
 that press; leaving it early is not a break but answers the reminder (see Timers.skip_break).
 
 Callable: get_state(), set_setting(key, value), set_steam_info(info), snooze(minutes),
-  start_break(), end_break(completed),
+  start_break(), end_break(completed), set_game_break_screen(appid, show), get_custom_image(),
+  get_image_folder(appid),
   test_reminder(kind), debug_advance(minutes) (testing only: makes `minutes` of play pass at once).
 Files in DECKY_PLUGIN_SETTINGS_DIR: settings.json (user settings), state.json (timers, so a Decky
   restart keeps the current cycle; if the plugin was gone for at least a break, a fresh cycle starts).
 """
 import asyncio
+import base64
 import json
 import os
 import random
@@ -71,10 +74,15 @@ DEFAULT_SETTINGS = {
     "interval_min": 45, "break_min": 4, "repeat": "once", "sound_break": True,
     "eye_mode": "sometimes", "eye_interval_min": 20, "sound_eye": False,
     "sound_break_over": True, "background": "night",
+    "custom_image": "",                 # path of the "custom" background image
+    "no_break_screen_games": [],        # app ids whose Steam button never opens the break screen
 }
 RANGES = {"interval_min": (15, 60), "break_min": (1, 15), "eye_interval_min": (10, 30)}
 CHOICES = {"repeat": ("off", "once", "until_break"), "eye_mode": ("off", "sometimes", "regular"),
-           "background": ("night", "sunset", "forest", "ocean", "game")}
+           "background": ("night", "sunset", "forest", "ocean", "game", "custom")}
+STEAM_USERDATA = os.path.join(decky.DECKY_USER_HOME, ".local", "share", "Steam", "userdata")
+IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 STATE_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "state.json")
 
@@ -90,6 +98,12 @@ def clean_setting(key: str, value):
         if value not in CHOICES[key]:
             raise ValueError(f"{key} must be one of {CHOICES[key]}")
         return value
+    if key == "custom_image":
+        if value and os.path.splitext(str(value))[1].lower() not in IMAGE_TYPES:
+            raise ValueError(f"custom_image must be one of {sorted(IMAGE_TYPES)}")
+        return str(value)
+    if key == "no_break_screen_games":
+        return sorted({int(appid) for appid in value if int(appid) > 0})
     return bool(value)
 
 
@@ -280,7 +294,7 @@ class Plugin:
 
     # --- settings and state files ---
     def _load_settings(self) -> dict:
-        settings = dict(DEFAULT_SETTINGS)
+        settings = json.loads(json.dumps(DEFAULT_SETTINGS))  # a copy, lists included
         try:
             with open(SETTINGS_FILE) as f:
                 saved = json.load(f)
@@ -411,7 +425,45 @@ class Plugin:
         self.timers.settings_changed(key, time.time())
         self._write_json(SETTINGS_FILE, self.settings)
         self._save_state()
+        await decky.emit("settings", self.settings)
         return await self.get_state()
+
+    async def set_game_break_screen(self, appid: int, show: bool) -> dict:
+        """Per-game exception: show=False keeps the Steam button from opening the break screen in that
+        game (reminders still come; quitting the game still opens it)."""
+        games = set(self.settings["no_break_screen_games"])
+        (games.discard if show else games.add)(int(appid))
+        return await self.set_setting("no_break_screen_games", sorted(games))
+
+    async def get_custom_image(self) -> str | None:
+        """The custom background as a data: URL (the break page can't read local files); None if unset,
+        missing, too big or not an image type we know."""
+        path = self.settings["custom_image"]
+        mime = IMAGE_TYPES.get(os.path.splitext(path)[1].lower()) if path else None
+        try:
+            if not mime or os.path.getsize(path) > MAX_IMAGE_BYTES:
+                return None
+            with open(path, "rb") as f:
+                return f"data:{mime};base64,{base64.b64encode(f.read()).decode()}"
+        except OSError:
+            decky.logger.warning("custom background %s can't be read", path)
+            return None
+
+    async def get_image_folder(self, appid: int = 0) -> str:
+        """Where the image picker should start: Steam's screenshots — most images on a handheld — which live
+        in a hidden folder nobody would click through to (userdata/<user>/760/remote/<appid>/screenshots).
+        The running game's screenshots if it has any, else the folder with one folder per game (named by
+        app id), else the home folder."""
+        try:
+            remotes = [os.path.join(STEAM_USERDATA, user, "760", "remote") for user in os.listdir(STEAM_USERDATA)]
+            remotes = [path for path in remotes if os.path.isdir(path)]
+        except OSError:
+            remotes = []
+        if not remotes:
+            return decky.DECKY_USER_HOME
+        remote = max(remotes, key=os.path.getmtime)  # the account that took screenshots most recently
+        game = os.path.join(remote, str(int(appid)), "screenshots")
+        return game if appid and os.path.isdir(game) else remote
 
     async def set_steam_info(self, info: dict) -> dict:
         """Steam's screensaver settings, sent by the frontend (seconds; 0 = never)."""

@@ -5,7 +5,7 @@ import { callable } from "@decky/api";
 
 export type Repeat = "off" | "once" | "until_break";
 export type EyeMode = "off" | "sometimes" | "regular";
-export type Background = "night" | "sunset" | "forest" | "ocean" | "game";
+export type Background = "night" | "sunset" | "forest" | "ocean" | "game" | "custom";
 
 export type Settings = {
   interval_min: number;
@@ -17,6 +17,8 @@ export type Settings = {
   sound_eye: boolean;
   sound_break_over: boolean;
   background: Background;
+  custom_image: string;
+  no_break_screen_games: number[];
 };
 
 export type State = {
@@ -41,7 +43,7 @@ export type SteamInfo = {
 
 export const getState = callable<[], { settings: Settings; state: State }>("get_state");
 export const setSetting = callable<
-  [key: keyof Settings, value: number | boolean | string],
+  [key: keyof Settings, value: Settings[keyof Settings]],
   { settings: Settings; state: State }
 >("set_setting");
 export const setSteamInfo = callable<[info: SteamInfo], State>("set_steam_info");
@@ -49,3 +51,8 @@ export const snooze = callable<[minutes: number], State>("snooze");
 export const testReminder = callable<[kind: "break" | "eye"], void>("test_reminder");
 export const startBreak = callable<[], State>("start_break");
 export const endBreak = callable<[completed: boolean], State>("end_break");
+export const setGameBreakScreen = callable<[appid: number, show: boolean], { settings: Settings; state: State }>(
+  "set_game_break_screen",
+);
+export const getCustomImage = callable<[], string | null>("get_custom_image");
+export const getImageFolder = callable<[appid: number], string>("get_image_folder");

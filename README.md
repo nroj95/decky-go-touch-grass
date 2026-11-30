@@ -19,9 +19,10 @@ Gentle break reminders for handheld gaming on SteamOS (Decky Loader plugin).
   is running, or with "Start break now" in the panel — never in the middle of a game and never from the
   "…" menu. Hold any button (or touch the screen) for 2 seconds to end it early; that doesn't count as a
   break. After the countdown, the next press counts the break and takes you back to your game.
-  Backgrounds: Night, Sunset, Forest, Ocean, or the current game's art.
-
-Planned: per-game exceptions, short "why" notes with sources, your own tips and background image.
+  Backgrounds: Night, Sunset, Forest, Ocean, the current game's art, or an image of your own.
+- **Per game**: turn the break screen off for a game (e.g. a competitive one) — then you only get the
+  reminders while playing it; quitting it still opens the break screen.
+- **"Why?"** buttons explain each kind of break in a few sentences, with the study behind it.
 
 Tested on a Lenovo Legion Go S with SteamOS 3.9.5. It relies on Steam internals (the screensaver page in
 Steam's CEF list, Steam's settings and menu stores, NavigateToRunningApp), which a Steam update could change.

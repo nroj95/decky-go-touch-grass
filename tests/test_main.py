@@ -35,6 +35,7 @@ async def _emit(event, *args):
 
 decky = types.ModuleType("decky")
 decky.DECKY_PLUGIN_SETTINGS_DIR = SETTINGS_DIR
+decky.DECKY_USER_HOME = tempfile.mkdtemp(prefix="go-touch-grass-home-")
 decky.logger = _Logger()
 decky.emit = _emit
 sys.modules["decky"] = decky
@@ -215,6 +216,8 @@ class TimerRules(unittest.TestCase):
         with self.assertRaises(ValueError):
             main.clean_setting("eye_mode", "often")
         self.assertEqual(main.clean_setting("background", "game"), "game")
+        self.assertEqual(main.clean_setting("background", "custom"), "custom")
+        self.assertEqual(main.clean_setting("no_break_screen_games", ["5", 3, 5, 0]), [3, 5])
         with self.assertRaises(ValueError):
             main.clean_setting("background", "plaid")
         with self.assertRaises(ValueError):
@@ -397,6 +400,55 @@ class PluginScenarios(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.plugin._state()["on_break_screen"])
         await self.play_minutes(5)                           # the overdue reminder comes at once
         self.assertEqual(self.reminders(), [("break", False)])
+
+    async def test_per_game_break_screen_exception(self):
+        await self.plugin.set_game_break_screen(413150, False)
+        await self.plugin.set_game_break_screen(70, False)
+        self.assertEqual(self.plugin.settings["no_break_screen_games"], [70, 413150])
+        await self.plugin.set_game_break_screen(413150, True)
+        self.assertEqual(self.plugin.settings["no_break_screen_games"], [70])
+        with open(main.SETTINGS_FILE) as f:
+            self.assertEqual(json.load(f)["no_break_screen_games"], [70])
+        self.assertEqual([e[1]["no_break_screen_games"] for e in EMITTED if e[0] == "settings"][-1], [70])
+
+    async def test_defaults_are_not_shared_between_loads(self):
+        a, b = self.plugin._load_settings(), self.plugin._load_settings()
+        a["no_break_screen_games"].append(1)
+        self.assertEqual(b["no_break_screen_games"], [])
+        self.assertEqual(main.DEFAULT_SETTINGS["no_break_screen_games"], [])
+
+    async def test_custom_image_as_data_url(self):
+        path = os.path.join(SETTINGS_DIR, "bg.png")
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\nfake")
+        self.assertIsNone(await self.plugin.get_custom_image())        # none chosen yet
+        await self.plugin.set_setting("custom_image", path)
+        url = await self.plugin.get_custom_image()
+        self.assertTrue(url.startswith("data:image/png;base64,"), url[:40])
+        os.remove(path)
+        self.assertIsNone(await self.plugin.get_custom_image())        # file gone
+        with self.assertRaises(ValueError):
+            await self.plugin.set_setting("custom_image", "/home/deck/notes.txt")
+
+    async def test_custom_image_too_big_is_ignored(self):
+        path = os.path.join(SETTINGS_DIR, "big.jpg")
+        with open(path, "wb") as f:
+            f.write(b"x" * 2048)
+        await self.plugin.set_setting("custom_image", path)
+        old, main.MAX_IMAGE_BYTES = main.MAX_IMAGE_BYTES, 1024
+        try:
+            self.assertIsNone(await self.plugin.get_custom_image())
+        finally:
+            main.MAX_IMAGE_BYTES = old
+
+    async def test_image_folder_prefers_the_games_screenshots(self):
+        home = decky.DECKY_USER_HOME
+        self.assertEqual(await self.plugin.get_image_folder(413150), home)           # no screenshots at all
+        remote = os.path.join(main.STEAM_USERDATA, "12345678", "760", "remote")
+        os.makedirs(os.path.join(remote, "413150", "screenshots"))
+        self.assertEqual(await self.plugin.get_image_folder(413150), os.path.join(remote, "413150", "screenshots"))
+        self.assertEqual(await self.plugin.get_image_folder(70), remote)             # game without screenshots
+        self.assertEqual(await self.plugin.get_image_folder(0), remote)              # no game running
 
     async def test_old_eye_switch_migrates_to_eye_mode(self):
         for old_value, mode in ((True, "regular"), (False, "off")):
