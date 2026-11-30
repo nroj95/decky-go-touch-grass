@@ -1,0 +1,15 @@
+{
+  "name": "Go Touch Grass",
+  "author": "nroj95",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "health",
+      "breaks",
+      "reminder"
+    ],
+    "description": "Gentle break reminders for handheld gaming: short eye breaks and real movement breaks, without ever interrupting an online match.",
+    "image": ""
+  }
+}
