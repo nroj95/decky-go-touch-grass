@@ -214,6 +214,9 @@ class TimerRules(unittest.TestCase):
             main.clean_setting("repeat", "always")
         with self.assertRaises(ValueError):
             main.clean_setting("eye_mode", "often")
+        self.assertEqual(main.clean_setting("background", "game"), "game")
+        with self.assertRaises(ValueError):
+            main.clean_setting("background", "plaid")
         with self.assertRaises(ValueError):
             main.clean_setting("nope", 1)
 
@@ -352,6 +355,48 @@ class PluginScenarios(unittest.IsolatedAsyncioTestCase):
         self.sys.play(20 * MIN)                              # device off for 20 min
         await self.plugin._main()
         self.assertAlmostEqual(self.plugin.timers.main_due - self.sys.wall, 45 * MIN, delta=1)
+
+    async def test_no_reminders_while_break_screen_open(self):
+        await self.plugin.set_setting("eye_mode", "off")
+        await self.plugin.start_break()
+        await self.play_minutes(50)                          # break would be due at 45
+        self.assertEqual(self.reminders(), [])
+        self.assertTrue(self.plugin._state()["on_break_screen"])
+
+    async def test_finished_break_screen_is_a_break_from_the_dismissal(self):
+        await self.plugin.set_setting("eye_mode", "off")
+        await self.play_minutes(46)                          # reminder at 45 -> break due
+        self.assertTrue(self.plugin.timers.break_pending)
+        await self.plugin.start_break()
+        await self.play_minutes(6)                           # countdown, then a while until the press
+        await self.plugin.end_break(True)
+        t = self.plugin.timers
+        self.assertFalse(t.break_pending)
+        self.assertEqual(t.last_break, self.sys.wall)
+        self.assertEqual(t.main_due, self.sys.wall + 45 * MIN)
+        self.assertIn("finished after 6.0 min", " ".join(decky.logger.lines))
+
+    async def test_break_screen_left_early_is_not_a_break_but_answers_the_reminder(self):
+        await self.plugin.set_setting("eye_mode", "off")
+        await self.play_minutes(46)                          # reminder at 45, follow-up planned at 55
+        due = self.plugin.timers.main_due
+        await self.plugin.start_break()
+        await self.play_minutes(1)
+        await self.plugin.end_break(False)
+        t = self.plugin.timers
+        self.assertFalse(t.break_pending)                    # Steam button won't reopen it
+        self.assertIsNone(t.last_break)
+        self.assertEqual(t.main_due, due)                    # the follow-up still comes
+        await self.play_minutes(9)
+        self.assertEqual(self.reminders(), [("break", False), ("break", True)])
+
+    async def test_stale_break_screen_lets_reminders_resume(self):
+        await self.plugin.set_setting("eye_mode", "off")
+        await self.plugin.start_break()                      # and the frontend never reports the end
+        await self.play_minutes(4 + 121)
+        self.assertFalse(self.plugin._state()["on_break_screen"])
+        await self.play_minutes(5)                           # the overdue reminder comes at once
+        self.assertEqual(self.reminders(), [("break", False)])
 
     async def test_old_eye_switch_migrates_to_eye_mode(self):
         for old_value, mode in ((True, "regular"), (False, "off")):

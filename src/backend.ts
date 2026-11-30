@@ -1,0 +1,51 @@
+/**
+ * src/backend.ts — types and calls shared by the panel and the break screen (see main.py).
+ */
+import { callable } from "@decky/api";
+
+export type Repeat = "off" | "once" | "until_break";
+export type EyeMode = "off" | "sometimes" | "regular";
+export type Background = "night" | "sunset" | "forest" | "ocean" | "game";
+
+export type Settings = {
+  interval_min: number;
+  break_min: number;
+  repeat: Repeat;
+  sound_break: boolean;
+  eye_mode: EyeMode;
+  eye_interval_min: number;
+  sound_eye: boolean;
+  sound_break_over: boolean;
+  background: Background;
+};
+
+export type State = {
+  main_due: number;
+  eye_due: number | null;
+  break_pending: boolean;
+  last_break: number | null;
+  away: boolean;
+  screensaver_delay_sec: number | null;
+  on_ac: boolean;
+  screensaver_in_game: boolean | null;
+  on_break_screen: boolean;
+};
+
+export type Reminder = { kind: "break" | "eye"; followup: boolean; break_min: number; sound: boolean };
+
+export type SteamInfo = {
+  screensaver_battery_sec: number | null;
+  screensaver_ac_sec: number | null;
+  screensaver_in_game: boolean | null;
+};
+
+export const getState = callable<[], { settings: Settings; state: State }>("get_state");
+export const setSetting = callable<
+  [key: keyof Settings, value: number | boolean | string],
+  { settings: Settings; state: State }
+>("set_setting");
+export const setSteamInfo = callable<[info: SteamInfo], State>("set_steam_info");
+export const snooze = callable<[minutes: number], State>("snooze");
+export const testReminder = callable<[kind: "break" | "eye"], void>("test_reminder");
+export const startBreak = callable<[], State>("start_break");
+export const endBreak = callable<[completed: boolean], State>("end_break");

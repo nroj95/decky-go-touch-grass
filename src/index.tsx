@@ -6,7 +6,10 @@
  *   definePlugin so they work while the panel is closed;
  * - sends Steam's screensaver settings to the backend (only the frontend can read Steam's settings
  *   store): on load and every STEAM_SYNC_MS, when they changed;
- * - renders the panel: what's next, snooze, the settings, and how breaks are detected.
+ * - opens the break screen (breakScreen.tsx) when a break is due and the Steam button opens the
+ *   Steam menu, when the game is quit, at once when no game runs, or from "Start break now";
+ * - renders the panel: what's next, snooze, start a break, the settings, and how breaks are detected.
+ * The "…" Quick Access menu never opens the break screen (people open it mid-match for brightness etc.).
  */
 import {
   ButtonItem,
@@ -17,50 +20,47 @@ import {
   ToggleField,
   staticClasses,
 } from "@decky/ui";
-import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
+import { addEventListener, definePlugin, removeEventListener, routerHook, toaster } from "@decky/api";
 import type { ToastData } from "@decky/api";
+import {
+  endBreak,
+  getState,
+  setSetting,
+  setSteamInfo,
+  snooze,
+  testReminder,
+  type Background,
+  type EyeMode,
+  type Reminder,
+  type Repeat,
+  type Settings,
+  type State,
+  type SteamInfo,
+} from "./backend";
+import { BREAK_ROUTE, BreakScreen, isBreakScreenOpen, openBreakScreen } from "./breakScreen";
 import { useEffect, useState } from "react";
 import { FaEye, FaSeedling } from "react-icons/fa";
-
-type Repeat = "off" | "once" | "until_break";
-type EyeMode = "off" | "sometimes" | "regular";
-type Settings = {
-  interval_min: number;
-  break_min: number;
-  repeat: Repeat;
-  sound_break: boolean;
-  eye_mode: EyeMode;
-  eye_interval_min: number;
-  sound_eye: boolean;
-};
-type State = {
-  main_due: number;
-  eye_due: number | null;
-  break_pending: boolean;
-  last_break: number | null;
-  away: boolean;
-  screensaver_delay_sec: number | null;
-  on_ac: boolean;
-  screensaver_in_game: boolean | null;
-};
-type Reminder = { kind: "break" | "eye"; followup: boolean; break_min: number; sound: boolean };
-type SteamInfo = {
-  screensaver_battery_sec: number | null;
-  screensaver_ac_sec: number | null;
-  screensaver_in_game: boolean | null;
-};
-
-const getState = callable<[], { settings: Settings; state: State }>("get_state");
-const setSetting = callable<[key: keyof Settings, value: number | boolean | string], { settings: Settings; state: State }>(
-  "set_setting",
-);
-const setSteamInfo = callable<[info: SteamInfo], State>("set_steam_info");
-const snooze = callable<[minutes: number], State>("snooze");
-const testReminder = callable<[kind: "break" | "eye"], void>("test_reminder");
 
 const TOAST_MS = 8000;
 const STEAM_SYNC_MS = 30_000;
 const SNOOZE_MIN = 15;
+const WATCH_MS = 250;
+const MENU_STEAM = 1; // Steam's open side menu: 0 none, 1 Steam menu, 2 "…" Quick Access
+
+/** The latest backend state, kept current for the triggers (the panel keeps its own copy). */
+let latestState: State | null = null;
+
+function runningAppId(): number {
+  return Number((window as any).SteamUIStore?.MainRunningAppID) || 0;
+}
+
+function openSideMenu(): number {
+  try {
+    return (window as any).SteamUIStore.WindowStore.SteamUIWindows[0].MenuStore.GetOpenSideMenu() ?? 0;
+  } catch {
+    return 0;
+  }
+}
 const iconStyle = { width: "100%", height: "100%", padding: "8px", boxSizing: "border-box" as const };
 
 /** Marks a toast of ours that must not play a sound (see installSilentToasts). */
@@ -94,12 +94,13 @@ function installSilentToasts(): () => void {
 
 function showReminder(r: Reminder) {
   const isBreak = r.kind === "break";
+  if (isBreak && !runningAppId()) return openBreakScreen(); // nothing to interrupt: the break starts now
   // one line: Steam cuts longer toast text off
   const body = !isBreak
     ? "Look far away for 20 seconds."
     : r.followup
-      ? `Your ${r.break_min}-minute break is still due.`
-      : `Time for a ${r.break_min}-minute break.`;
+      ? "Still due: press Steam to start."
+      : `${r.break_min}-min break: press Steam to start.`;
   const toast: ToastData & { [SILENT_FLAG]: boolean } = {
     title: isBreak ? "Go touch grass" : "Eye break",
     body,
@@ -218,6 +219,11 @@ function Content() {
             )}
           </div>
         </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => openBreakScreen()}>
+            Start break now
+          </ButtonItem>
+        </PanelSectionRow>
         {soon && !state.away && (
           <PanelSectionRow>
             <ButtonItem layout="below" onClick={() => void snooze(SNOOZE_MIN).then(setState)}>
@@ -267,6 +273,37 @@ function Content() {
         </PanelSectionRow>
         <PanelSectionRow>
           <ToggleField label="Sound" checked={settings.sound_break} onChange={change("sound_break")} />
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="Break screen">
+        <PanelSectionRow>
+          <div style={small}>
+            Opens when you press the Steam button while a break is due, when you quit the game, or right away
+            when no game is running. Hold any button to end it early.
+          </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem
+            label="Background"
+            layout="below"
+            rgOptions={[
+              { data: "night", label: "Night" },
+              { data: "sunset", label: "Sunset" },
+              { data: "forest", label: "Forest" },
+              { data: "ocean", label: "Ocean" },
+              { data: "game", label: "Current game's art" },
+            ]}
+            selectedOption={settings.background}
+            onChange={(o) => change("background")(o.data as Background)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Sound when the break is over"
+            checked={settings.sound_break_over}
+            onChange={change("sound_break_over")}
+          />
         </PanelSectionRow>
       </PanelSection>
 
@@ -328,8 +365,35 @@ function Content() {
   );
 }
 
+/**
+ * Open the break screen when a break is due and the user steps out of the game: the Steam button opens
+ * the Steam menu, or the game is quit. Polls Steam's menu store and running app every WATCH_MS.
+ */
+function watchTriggers(): () => void {
+  let menu = openSideMenu();
+  let app = runningAppId();
+  const timer = setInterval(() => {
+    const newMenu = openSideMenu();
+    const newApp = runningAppId();
+    const due = !!latestState?.break_pending && !latestState.on_break_screen && !isBreakScreenOpen();
+    if (due && newMenu === MENU_STEAM && menu !== MENU_STEAM) openBreakScreen();
+    else if (due && app && !newApp) openBreakScreen(app); // quit the game: show its art
+    menu = newMenu;
+    app = newApp;
+  }, WATCH_MS);
+  return () => clearInterval(timer);
+}
+
 export default definePlugin(() => {
   const uninstallSilentToasts = installSilentToasts();
+  routerHook.addRoute(BREAK_ROUTE, BreakScreen, { exact: true });
+  const onState = addEventListener<[State]>("state", (s) => (latestState = s));
+  void getState().then(({ state }) => {
+    latestState = state;
+    // no break screen can be open while the plugin loads (e.g. after a Steam restart): tell the backend
+    if (state.on_break_screen && !isBreakScreenOpen()) void endBreak(false).then((s) => (latestState = s));
+  });
+  const stopWatching = watchTriggers();
   const onReminder = addEventListener<[Reminder]>("reminder", showReminder);
   let lastSent = "";
   const syncSteam = () => {
@@ -350,6 +414,9 @@ export default definePlugin(() => {
     icon: <FaSeedling />,
     onDismount() {
       removeEventListener("reminder", onReminder);
+      removeEventListener("state", onState);
+      stopWatching();
+      routerHook.removeRoute(BREAK_ROUTE);
       clearInterval(steamTimer);
       uninstallSilentToasts();
     },

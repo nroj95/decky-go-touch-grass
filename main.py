@@ -36,7 +36,12 @@ since only it can see Steam's settings store. The backend picks the battery or p
 the current power source.
 
 Events to the frontend: "reminder" {kind: "break"|"eye", followup, break_min, sound}, "state" (panel).
+The break screen (frontend) reports start_break() / end_break(completed): while it is open no
+reminders fire; finishing it (dismissed after the countdown) is a break, and the timers restart at
+that press; leaving it early is not a break but answers the reminder (see Timers.skip_break).
+
 Callable: get_state(), set_setting(key, value), set_steam_info(info), snooze(minutes),
+  start_break(), end_break(completed),
   test_reminder(kind), debug_advance(minutes) (testing only: makes `minutes` of play pass at once).
 Files in DECKY_PLUGIN_SETTINGS_DIR: settings.json (user settings), state.json (timers, so a Decky
   restart keeps the current cycle; if the plugin was gone for at least a break, a fresh cycle starts).
@@ -57,6 +62,7 @@ SOMETIMES_CHANCE = 0.5          # "sometimes": share of reminder periods that ge
 TICK_SEC = 1.0
 SCREENSAVER_POLL_SEC = 2.0
 MIN_SUSPEND_SEC = 5.0           # shorter clock gaps are scheduling noise, not sleep
+BREAK_SCREEN_GRACE_SEC = 2 * 3600  # safety net: a break screen open this much longer than a break is stale
 SAVE_EVERY_SEC = 30.0
 CEF_TARGETS_URL = "http://127.0.0.1:8080/json"
 SCREENSAVER_TITLE = "Steam Screensaver"
@@ -64,9 +70,11 @@ SCREENSAVER_TITLE = "Steam Screensaver"
 DEFAULT_SETTINGS = {
     "interval_min": 45, "break_min": 4, "repeat": "once", "sound_break": True,
     "eye_mode": "sometimes", "eye_interval_min": 20, "sound_eye": False,
+    "sound_break_over": True, "background": "night",
 }
 RANGES = {"interval_min": (15, 60), "break_min": (1, 15), "eye_interval_min": (10, 30)}
-CHOICES = {"repeat": ("off", "once", "until_break"), "eye_mode": ("off", "sometimes", "regular")}
+CHOICES = {"repeat": ("off", "once", "until_break"), "eye_mode": ("off", "sometimes", "regular"),
+           "background": ("night", "sunset", "forest", "ocean", "game")}
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 STATE_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "state.json")
 
@@ -166,13 +174,22 @@ class Timers:
                 return [{"kind": "eye", "followup": False}]
         return []
 
+    def take_break(self, now: float):
+        """A break was taken and the user is back at `now`: the next stretch of play starts."""
+        self.start_cycle(now)
+        self.last_break = now
+
     def back(self, now: float, last_touch: float) -> bool:
         """The user is back after being away since `last_touch`. True if that was a break."""
         if now - last_touch >= self.settings["break_min"] * 60:
-            self.start_cycle(now)
-            self.last_break = now
+            self.take_break(now)
             return True
         return False
+
+    def skip_break(self):
+        """The break screen was left early: not a break, but the reminder is answered (no reopening
+        on the next Steam button press); the repeat setting decides when the next reminder comes."""
+        self.break_pending = False
 
     def snooze(self, now: float, minutes: int):
         """Push the break reminder to at least `minutes` from now (never earlier than planned)."""
@@ -253,6 +270,7 @@ class Plugin:
             self.timers = Timers(self.settings, now)
             decky.logger.info("fresh cycle (no saved state, or the plugin was gone for at least a break)")
         self.away_since: float | None = None      # estimated last touch while the screensaver runs
+        self.break_screen_since: float | None = None  # when the break screen opened
         self.screensaver: bool | None = None
         self.loop_task = asyncio.get_running_loop().create_task(self._loop())
 
@@ -326,7 +344,11 @@ class Plugin:
                 if mono - last_poll >= SCREENSAVER_POLL_SEC:
                     last_poll = mono
                     await self._check_screensaver(wall)
-                if self.away_since is None:
+                if self.break_screen_since is not None and \
+                        wall - self.break_screen_since > self.settings["break_min"] * 60 + BREAK_SCREEN_GRACE_SEC:
+                    decky.logger.warning("break screen never reported its end; reminders resume")
+                    self.break_screen_since = None
+                if self.away_since is None and self.break_screen_since is None:
                     for reminder in self.timers.due(wall):
                         await self._remind(reminder)
                         await self._emit_state()
@@ -374,6 +396,7 @@ class Plugin:
             "last_break": t.last_break, "away": self.away_since is not None,
             "screensaver_delay_sec": self._screensaver_delay(), "on_ac": on_ac_power(),
             "screensaver_in_game": self.steam["screensaver_in_game"],
+            "on_break_screen": self.break_screen_since is not None,
         }
 
     async def _emit_state(self):
@@ -405,6 +428,29 @@ class Plugin:
 
     async def test_reminder(self, kind: str = "break"):
         await self._remind({"kind": "eye" if kind == "eye" else "break", "followup": False})
+
+    async def start_break(self) -> dict:
+        """The break screen opened (Steam button while a break was due, game exit, or "Start break now")."""
+        self.break_screen_since = time.time()
+        decky.logger.info("break screen opened")
+        await self._emit_state()
+        return self._state()
+
+    async def end_break(self, completed: bool) -> dict:
+        """The break screen closed: `completed` = dismissed after the countdown (a break, timers restart
+        now); otherwise left early (not a break, the reminder counts as answered)."""
+        now = time.time()
+        minutes = (now - self.break_screen_since) / 60 if self.break_screen_since else 0
+        self.break_screen_since = None
+        if completed:
+            self.timers.take_break(now)
+            decky.logger.info("break screen finished after %.1f min — break taken, timers restart", minutes)
+        else:
+            self.timers.skip_break()
+            decky.logger.info("break screen left early after %.1f min — not a break", minutes)
+        self._save_state()
+        await self._emit_state()
+        return self._state()
 
     async def debug_advance(self, minutes: float) -> dict:
         """Testing only: as if `minutes` more of play had passed."""

@@ -14,11 +14,17 @@ Gentle break reminders for handheld gaming on SteamOS (Decky Loader plugin).
 - Sound on/off per reminder type (the plugin makes Steam honour "no sound" for its toasts, which
   Steam otherwise ignores for Decky toasts), snooze for 15 min.
 
-Planned: a full-screen break screen when you press the Steam button while a break is due (never in the
-middle of a game), per-game exceptions, and short "why" notes with sources.
+- **Break screen**: a full-screen countdown with one random tip (eyes, neck, hands, moving, water). It opens
+  when you press the Steam button while a break is due, when you quit the game, right away when no game
+  is running, or with "Start break now" in the panel — never in the middle of a game and never from the
+  "…" menu. Hold any button (or touch the screen) for 2 seconds to end it early; that doesn't count as a
+  break. After the countdown, the next press counts the break and takes you back to your game.
+  Backgrounds: Night, Sunset, Forest, Ocean, or the current game's art.
+
+Planned: per-game exceptions, short "why" notes with sources, your own tips and background image.
 
 Tested on a Lenovo Legion Go S with SteamOS 3.9.5. It relies on Steam internals (the screensaver page in
-Steam's CEF list, Steam's settings store), which a Steam update could change.
+Steam's CEF list, Steam's settings and menu stores, NavigateToRunningApp), which a Steam update could change.
 
 ## Development
 
