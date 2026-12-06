@@ -220,8 +220,25 @@ class TimerRules(unittest.TestCase):
         self.assertEqual(main.clean_setting("no_break_screen_games", ["5", 3, 5, 0]), [3, 5])
         with self.assertRaises(ValueError):
             main.clean_setting("background", "plaid")
+        self.assertEqual(main.DEFAULT_SETTINGS["travel_mode"], "auto")
+        self.assertIs(main.DEFAULT_SETTINGS["travel_airplane"], True)
+        self.assertIs(main.clean_setting("travel_airplane", 0), False)
+        for mode in ("off", "auto", "always"):
+            self.assertEqual(main.clean_setting("travel_mode", mode), mode)
+        with self.assertRaises(ValueError):
+            main.clean_setting("travel_mode", True)
+        self.assertEqual(main.clean_setting("travel_networks", ["b", "a", "b", " ", ""]), ["a", "b"])
+        self.assertEqual(len(main.clean_setting("travel_networks", [f"n{i}" for i in range(50)])), 20)
         with self.assertRaises(ValueError):
             main.clean_setting("nope", 1)
+
+    def test_parse_active_network(self):
+        self.assertEqual(main.parse_active_network("HomeNet-5G:802-11-wireless\nlo:loopback\n"), "HomeNet-5G")
+        self.assertEqual(main.parse_active_network("lo:loopback\nPhone hotspot:802-11-wireless\n"), "Phone hotspot")
+        self.assertEqual(main.parse_active_network("Cafe\\: guest:802-11-wireless\n"), "Cafe: guest")
+        self.assertEqual(main.parse_active_network("Wired connection 1:802-3-ethernet\n"), "Wired connection 1")
+        self.assertIsNone(main.parse_active_network("lo:loopback\nwg0:wireguard\n"))
+        self.assertIsNone(main.parse_active_network(""))
 
 
 class FakeSystem:

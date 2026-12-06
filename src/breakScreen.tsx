@@ -36,7 +36,8 @@
 import { Focusable, GamepadButton, Navigation } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { endBreak, getCustomImage, getState, startBreak, type Background, type Settings } from "./backend";
+import { endBreak, getCustomImage, getNetwork, getState, startBreak, type Background, type Settings } from "./backend";
+import { travelTips } from "./travel";
 
 export const BREAK_ROUTE = "/go-touch-grass/break";
 const HOLD_MS = 2000;
@@ -44,21 +45,32 @@ const INPUT_GRACE_MS = 400;
 const HINT_FOR_FIRST_BREAKS = 3;
 const DONE_SOUND = "/sounds/deck_ui_achievement_toast.wav";
 
-const TIPS: { icon: string; text: string }[] = [
-  { icon: "👀", text: "Look out a window at the farthest thing you can see." },
+/** homeOnly: needs a room, the outdoors or space around you, so it's left out of travel tips (see travel.ts). */
+type Tip = { icon: string; text: string; homeOnly?: boolean };
+const TIPS: Tip[] = [
+  { icon: "👀", text: "If there's a window nearby, look at the farthest thing outside." },
+  { icon: "👀", text: "Look at the farthest point you can see and let your eyes relax for 20 seconds." },
   { icon: "👀", text: "Close your eyes and take five slow, deep breaths." },
   { icon: "🦒", text: "Tuck your chin in, then slowly look up at the ceiling. 5 times." },
   { icon: "🦒", text: "Tilt your head toward each shoulder and hold for 10 seconds." },
   { icon: "💪", text: "Roll your shoulders back 10 times." },
-  { icon: "💪", text: "Clasp your hands behind your back and open up your chest." },
+  { icon: "💪", text: "Clasp your hands behind your back and open up your chest.", homeOnly: true },
+  { icon: "💪", text: "Sit up straight and squeeze your shoulder blades together. Hold for 5 seconds, 5 times." },
+  { icon: "💪", text: "Sit tall and gently twist to each side. Hold for 10 seconds." },
   { icon: "✋", text: "Spread your fingers wide, then make a tight fist. 10 times." },
   { icon: "✋", text: "Gently bend each wrist back and forward, 10 seconds each." },
   { icon: "✋", text: "Shake out your hands and wiggle your thumbs." },
-  { icon: "🚶", text: "Stand up and walk to another room." },
-  { icon: "🚶", text: "Stand up, reach for the ceiling, then try to touch your toes." },
-  { icon: "💧", text: "Drink a glass of water." },
-  { icon: "🪟", text: "Open a window and take a few deep breaths of fresh air." },
-  { icon: "🌱", text: "Step outside for a moment. Actual grass optional." },
+  { icon: "🦶", text: "Point your toes, then pull them up toward you. 10 times." },
+  { icon: "🦶", text: "Circle each ankle slowly, 10 times each way." },
+  { icon: "🦵", text: "Feet flat on the floor: lift your heels, then your toes. 20 times." },
+  { icon: "🦵", text: "Pull one knee up toward your chest and hold for 5 seconds. 5 times each leg." },
+  { icon: "🚶", text: "Stand up and walk to another room.", homeOnly: true },
+  { icon: "🚶", text: "Stand up, reach for the ceiling, then try to touch your toes.", homeOnly: true },
+  { icon: "🚶", text: "If you can, stand up and walk around for a minute." },
+  { icon: "🚶", text: "If you can, stand up and rise onto your toes and back down. 10 times." },
+  { icon: "💧", text: "Drink some water." },
+  { icon: "🪟", text: "Open a window and take a few deep breaths of fresh air.", homeOnly: true },
+  { icon: "🌱", text: "Step outside for a moment. Actual grass optional.", homeOnly: true },
 ];
 
 const BACKGROUNDS: Record<Exclude<Background, "game" | "custom">, string> = {
@@ -116,12 +128,13 @@ function leaveBreakScreen(completed: boolean, navigate = true) {
 }
 
 // --- helpers ---
-function pickTip(): { icon: string; text: string } {
-  const last = Number(localStorage.getItem("goTouchGrass.lastTip") ?? -1);
-  let i = Math.floor(Math.random() * TIPS.length);
-  if (i === last) i = (i + 1) % TIPS.length;
-  localStorage.setItem("goTouchGrass.lastTip", String(i));
-  return TIPS[i];
+function pickTip(travel: boolean): Tip {
+  const tips = travel ? TIPS.filter((t) => !t.homeOnly) : TIPS;
+  const last = localStorage.getItem("goTouchGrass.lastTipText");
+  let i = Math.floor(Math.random() * tips.length);
+  if (tips[i].text === last) i = (i + 1) % tips.length;
+  localStorage.setItem("goTouchGrass.lastTipText", tips[i].text);
+  return tips[i];
 }
 
 function countBreakShown(): number {
@@ -176,7 +189,7 @@ export function BreakScreen() {
   const [endAt, setEndAt] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now());
   const [progress, setProgress] = useState(0);
-  const [tip] = useState(pickTip);
+  const [tip, setTip] = useState<Tip | null>(null); // picked once the settings are known
   const [showHint] = useState(() => countBreakShown() <= HINT_FOR_FIRST_BREAKS);
   const openedAt = useRef(Date.now());
   const held = useRef(new Set<string>()); // buttons/touch pressed after the screen opened
@@ -217,6 +230,10 @@ export function BreakScreen() {
   useEffect(() => {
     void getState().then(({ settings }) => {
       setSettings(settings);
+      void getNetwork().then(
+        (network) => setTip(pickTip(travelTips(settings, network))),
+        () => setTip(pickTip(travelTips(settings, null))),
+      );
       setEndAt(openedAt.current + settings.break_min * 60_000);
     });
     const timer = setInterval(() => setNow(Date.now()), 100);
@@ -327,8 +344,8 @@ export function BreakScreen() {
           <div style={{ ...text, fontSize: "96px", fontWeight: 200, fontVariantNumeric: "tabular-nums", lineHeight: 1 }}>
             {remaining === null ? "" : mmss(remaining)}
           </div>
-          <div style={{ ...text, fontSize: "20px", maxWidth: "620px", textAlign: "center", lineHeight: 1.4 }}>
-            {tip.icon}&nbsp; {tip.text}
+          <div style={{ ...text, fontSize: "20px", maxWidth: "620px", minHeight: "56px", textAlign: "center", lineHeight: 1.4 }}>
+            {tip && <>{tip.icon}&nbsp; {tip.text}</>}
           </div>
           <div style={{ marginTop: "28px", width: "320px", height: "6px", borderRadius: "3px", background: "rgba(255,255,255,0.14)" }}>
             <div

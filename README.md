@@ -20,6 +20,13 @@ Gentle break reminders for handheld gaming on SteamOS (Decky Loader plugin).
   "…" menu. Hold any button (or touch the screen) for 2 seconds to end it early; that doesn't count as a
   break. After the countdown, the next press counts the break and takes you back to your game.
   Backgrounds: Night, Sunset, Forest, Ocean, the current game's art, or an image of your own.
+- **Travel tips**: in a seat on a plane, train, bus or car the break screen leaves out tips that need a
+  room, going outside or space around you (no "walk to another room", no big arm stretches); what's left
+  works in a seat — ankle circles, calf pumps, a seated twist, neck and hands, looking out the window — plus
+  a short walk "if you can". *Automatic* (default) turns them on in airplane mode (a switch: turn it off if
+  you use airplane mode at home) or on a network you marked as a travel network (e.g. your phone's hotspot);
+  or *Always* / *Off*. The network name is read from NetworkManager when needed and only stored if you mark
+  it.
 - **Per game**: turn the break screen off for a game (e.g. a competitive one) — then you only get the
   reminders while playing it; quitting it still opens the break screen.
 - **"Why?"** buttons explain each kind of break in a few sentences, with the study behind it.

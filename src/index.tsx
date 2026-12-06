@@ -30,10 +30,12 @@ import type { FileSelectionType, ToastData } from "@decky/api";
 import {
   endBreak,
   getImageFolder,
+  getNetwork,
   getState,
   setGameBreakScreen,
   setSetting,
   setSteamInfo,
+  setTravelNetwork,
   snooze,
   testReminder,
   type Background,
@@ -43,7 +45,9 @@ import {
   type Settings,
   type State,
   type SteamInfo,
+  type TravelMode,
 } from "./backend";
+import { travelTips, useAirplaneMode, watchAirplaneMode } from "./travel";
 import { BREAK_ROUTE, BreakScreen, isBreakScreenOpen, openBreakScreen } from "./breakScreen";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { FaEye, FaSeedling } from "react-icons/fa";
@@ -347,19 +351,32 @@ function Content() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [state, setState] = useState<State | null>(null);
   const [, setClock] = useState(0);
+  const airplane = useAirplaneMode();
+  const [network, setNetwork] = useState<string | null>(null);
 
   useEffect(() => {
     void getState().then((r) => {
       setSettings(r.settings);
       setState(r.state);
     });
+    const readNetwork = () => void getNetwork().then(setNetwork, () => setNetwork(null));
+    readNetwork();
     const listener = addEventListener<[State]>("state", setState);
-    const timer = setInterval(() => setClock((c) => c + 1), 15_000); // keep "in N min" current
+    const timer = setInterval(() => {
+      setClock((c) => c + 1); // keep "in N min" current
+      readNetwork();
+    }, 15_000);
     return () => {
       removeEventListener("state", listener);
       clearInterval(timer);
     };
   }, []);
+
+  const markNetwork = (name: string, travel: boolean) =>
+    void setTravelNetwork(name, travel).then((r) => {
+      setSettings(r.settings);
+      setState(r.state);
+    });
 
   const change = <K extends keyof Settings>(key: K) => (value: Settings[K]) => {
     setSettings((old) => (old ? { ...old, [key]: value } : old));
@@ -526,6 +543,57 @@ function Content() {
           </>
         )}
         <PanelSectionRow>
+          <DropdownItem
+            label="Travel tips"
+            layout="below"
+            rgOptions={[
+              { data: "auto", label: "Automatic" },
+              { data: "always", label: "Always" },
+              { data: "off", label: "Off" },
+            ]}
+            selectedOption={settings.travel_mode}
+            onChange={(o) => change("travel_mode")(o.data as TravelMode)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <div style={small}>
+            For a seat on a plane, train, bus or car: leaves out tips that need a room, going outside or space
+            around you.
+            {settings.travel_mode === "auto" && " Automatic: when one of the switches below applies."}{" "}
+            {travelTips(settings, network, airplane) ? "On now." : "Off now."}
+          </div>
+        </PanelSectionRow>
+        {settings.travel_mode === "auto" && (
+          <PanelSectionRow>
+            <ToggleField
+              label="In airplane mode"
+              description={airplane ? "Airplane mode is on now." : "Turn off if you use airplane mode at home."}
+              checked={settings.travel_airplane}
+              onChange={change("travel_airplane")}
+            />
+          </PanelSectionRow>
+        )}
+        {settings.travel_mode === "auto" && network !== null && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Travel network"
+              description={`"${network}" means I'm travelling (e.g. your phone's hotspot)`}
+              checked={settings.travel_networks.includes(network)}
+              onChange={(on) => markNetwork(network, on)}
+            />
+          </PanelSectionRow>
+        )}
+        {settings.travel_mode === "auto" &&
+          settings.travel_networks
+            .filter((name) => name !== network)
+            .map((name) => (
+              <PanelSectionRow key={name}>
+                <ButtonItem layout="below" onClick={() => markNetwork(name, false)}>
+                  Forget travel network "{name}"
+                </ButtonItem>
+              </PanelSectionRow>
+            ))}
+        <PanelSectionRow>
           <ToggleField
             label="Sound when the break is over"
             checked={settings.sound_break_over}
@@ -631,6 +699,7 @@ export default definePlugin(() => {
     if (state.on_break_screen && !isBreakScreenOpen()) void endBreak(false).then((s) => (latestState = s));
   });
   const stopWatching = watchTriggers();
+  const stopAirplaneWatch = watchAirplaneMode();
   const onReminder = addEventListener<[Reminder]>("reminder", showReminder);
   let lastSent = "";
   const syncSteam = () => {
@@ -654,6 +723,7 @@ export default definePlugin(() => {
       removeEventListener("state", onState);
       removeEventListener("settings", onSettings);
       stopWatching();
+      stopAirplaneWatch();
       routerHook.removeRoute(BREAK_ROUTE);
       clearInterval(steamTimer);
       uninstallSilentToasts();

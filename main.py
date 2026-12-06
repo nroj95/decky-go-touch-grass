@@ -53,6 +53,7 @@ import base64
 import json
 import os
 import random
+import re
 import time
 import urllib.request
 
@@ -76,15 +77,21 @@ DEFAULT_SETTINGS = {
     "sound_break_over": True, "background": "night",
     "custom_image": "",                 # path of the "custom" background image
     "no_break_screen_games": [],        # app ids whose Steam button never opens the break screen
+    "travel_mode": "auto",              # travel tips: off / auto (airplane mode or a travel network) / always
+    "travel_airplane": True,            # with "auto": airplane mode counts as travelling
+    "travel_networks": [],              # network names (e.g. a phone hotspot) that mean "travelling"
 }
 RANGES = {"interval_min": (15, 60), "break_min": (1, 15), "eye_interval_min": (10, 30)}
 CHOICES = {"repeat": ("off", "once", "until_break"), "eye_mode": ("off", "sometimes", "regular"),
-           "background": ("night", "sunset", "forest", "ocean", "game", "custom")}
+           "background": ("night", "sunset", "forest", "ocean", "game", "custom"),
+           "travel_mode": ("off", "auto", "always")}
 STEAM_USERDATA = os.path.join(decky.DECKY_USER_HOME, ".local", "share", "Steam", "userdata")
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 STATE_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "state.json")
+NETWORK_TYPES = ("802-11-wireless", "802-3-ethernet", "bluetooth", "gsm", "cdma")  # not loopback, VPN, …
+MAX_TRAVEL_NETWORKS = 20
 
 
 def clean_setting(key: str, value):
@@ -104,7 +111,34 @@ def clean_setting(key: str, value):
         return str(value)
     if key == "no_break_screen_games":
         return sorted({int(appid) for appid in value if int(appid) > 0})
+    if key == "travel_networks":
+        names = sorted({str(name)[:64] for name in value if str(name).strip()})
+        return names[:MAX_TRAVEL_NETWORKS]
     return bool(value)
+
+
+def parse_active_network(nmcli_output: str) -> str | None:
+    """The name of the first real network in `nmcli -t -f NAME,TYPE connection show --active` (for Wi-Fi
+    that is normally the network's name, e.g. a phone hotspot's). nmcli -t escapes ":" and "\\" in names."""
+    for line in nmcli_output.splitlines():
+        fields = re.split(r"(?<!\\):", line)
+        if len(fields) >= 2 and fields[-1] in NETWORK_TYPES:
+            name = ":".join(fields[:-1]).replace("\\:", ":").replace("\\\\", "\\")
+            return name or None
+    return None
+
+
+async def current_network() -> str | None:
+    """The network the device is on now, via NetworkManager; None when offline or nmcli fails."""
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}  # Decky's libs break host tools
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env)
+        out, _ = await asyncio.wait_for(proc.communicate(), 3)
+    except (OSError, asyncio.TimeoutError):
+        return None
+    return parse_active_network(out.decode(errors="replace"))
 
 
 class Timers:
@@ -434,6 +468,17 @@ class Plugin:
         games = set(self.settings["no_break_screen_games"])
         (games.discard if show else games.add)(int(appid))
         return await self.set_setting("no_break_screen_games", sorted(games))
+
+    async def get_network(self) -> str | None:
+        """The current network's name, for "travel networks" (read on demand, never stored unless marked)."""
+        return await current_network()
+
+    async def set_travel_network(self, name: str, travel: bool) -> dict:
+        """Mark (or unmark) a network as one that means travelling: with travel_mode "auto", breaks on it
+        get travel tips."""
+        names = set(self.settings["travel_networks"])
+        (names.add if travel else names.discard)(str(name))
+        return await self.set_setting("travel_networks", sorted(names))
 
     async def get_custom_image(self) -> str | None:
         """The custom background as a data: URL (the break page can't read local files); None if unset,

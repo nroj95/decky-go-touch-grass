@@ -6,6 +6,8 @@ import { callable } from "@decky/api";
 export type Repeat = "off" | "once" | "until_break";
 export type EyeMode = "off" | "sometimes" | "regular";
 export type Background = "night" | "sunset" | "forest" | "ocean" | "game" | "custom";
+/** Travel tips: off, automatic (airplane mode or a marked travel network), or always. */
+export type TravelMode = "off" | "auto" | "always";
 
 export type Settings = {
   interval_min: number;
@@ -19,6 +21,9 @@ export type Settings = {
   background: Background;
   custom_image: string;
   no_break_screen_games: number[];
+  travel_mode: TravelMode;
+  travel_airplane: boolean;
+  travel_networks: string[];
 };
 
 export type State = {
@@ -56,3 +61,8 @@ export const setGameBreakScreen = callable<[appid: number, show: boolean], { set
 );
 export const getCustomImage = callable<[], string | null>("get_custom_image");
 export const getImageFolder = callable<[appid: number], string>("get_image_folder");
+/** The current network's name (Wi-Fi: normally the network's own name); null when offline. */
+export const getNetwork = callable<[], string | null>("get_network");
+export const setTravelNetwork = callable<[name: string, travel: boolean], { settings: Settings; state: State }>(
+  "set_travel_network",
+);
