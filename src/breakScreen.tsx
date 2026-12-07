@@ -40,7 +40,7 @@ import { endBreak, getCustomImage, getNetwork, getState, startBreak, type Backgr
 import { travelTips } from "./travel";
 
 export const BREAK_ROUTE = "/go-touch-grass/break";
-const HOLD_MS = 2000;
+const HOLD_MS = 5000; // long enough that a break isn't ended by accident
 const INPUT_GRACE_MS = 400;
 const HINT_FOR_FIRST_BREAKS = 3;
 const DONE_SOUND = "/sounds/deck_ui_achievement_toast.wav";

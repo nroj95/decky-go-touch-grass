@@ -4,6 +4,7 @@ Gentle break reminders for handheld gaming on SteamOS (Decky Loader plugin).
 
 - **Break reminder** every 45 min (15–60) for a real break of 4 min (1–15): stand up, stretch, drink water.
   If you keep playing: no repeat, one more reminder after 10 min (default), or every 10 min until a break.
+  Ignoring a reminder doesn't push the next ones back: 45 → 55 → 90 → 100 min (snoozing does).
 - **Eye break**: look at something far away for 20 seconds. *Sometimes* (default: about every other
   break period, at a random moment), *regularly* (every 10–30 min) or off. Never within 10 min before
   or after a break reminder.
@@ -17,7 +18,7 @@ Gentle break reminders for handheld gaming on SteamOS (Decky Loader plugin).
 - **Break screen**: a full-screen countdown with one random tip (eyes, neck, hands, moving, water). It opens
   when you press the Steam button while a break is due, when you quit the game, right away when no game
   is running, or with "Start break now" in the panel — never in the middle of a game and never from the
-  "…" menu. Hold any button (or touch the screen) for 2 seconds to end it early; that doesn't count as a
+  "…" menu. Hold any button (or touch the screen) for 5 seconds to end it early; that doesn't count as a
   break. After the countdown, the next press counts the break and takes you back to your game.
   Backgrounds: Night, Sunset, Forest, Ocean, the current game's art, or an image of your own.
 - **Travel tips**: in a seat on a plane, train, bus or car the break screen leaves out tips that need a

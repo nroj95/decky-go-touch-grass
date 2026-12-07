@@ -80,13 +80,13 @@ class TimerRules(unittest.TestCase):
     def test_sometimes_picked_eye_break_in_the_quiet_middle(self):
         got = run_until(timers(rng=FakeRng(True)), 0, 101 * MIN)
         # period 0-45: eye window 15..35 -> 15; break 45, follow-up 55 starts the next period
-        # (next break 100): window 70..90 -> 70
+        # (next break 90, counted from 45): window 70..80 -> 70
         self.assertEqual(got, [(15.0, "eye", False), (45.0, "break", False), (55.0, "break", True),
-                               (70.0, "eye", False), (100.0, "break", False)])
+                               (70.0, "eye", False), (90.0, "break", False), (100.0, "break", True)])
 
     def test_sometimes_not_picked_no_eye_break(self):
         got = run_until(timers(rng=FakeRng(False)), 0, 101 * MIN)
-        self.assertEqual([k for _, k, _ in got], ["break", "break", "break"])
+        self.assertEqual([k for _, k, _ in got], ["break"] * 4)
 
     def test_sometimes_no_room_with_short_interval(self):
         got = run_until(timers(rng=FakeRng(True), interval_min=20, repeat="off"), 0, 61 * MIN)
@@ -110,9 +110,9 @@ class TimerRules(unittest.TestCase):
     def test_regular_at_20_skip_40_no_eye_right_after_followup(self):
         got = run_until(timers(eye_mode="regular"), 0, 101 * MIN)
         # 20 eye; 40 skipped (break in 5); 45 break; 55 follow-up starts the next period, eye 20 later
-        # at 75; 95 skipped (break in 5); 100 break. Nothing 5 min after the follow-up.
+        # at 75; 90 break; 95 skipped (5 after it); 100 follow-up. Nothing 5 min after the follow-up.
         self.assertEqual(got, [(20.0, "eye", False), (45.0, "break", False), (55.0, "break", True),
-                               (75.0, "eye", False), (100.0, "break", False)])
+                               (75.0, "eye", False), (90.0, "break", False), (100.0, "break", True)])
 
     def test_no_eye_break_right_after_a_snoozed_reminder(self):
         # 10-min eye breaks: anchor 40 (skipped, break in 5). Reminder at 45, snoozed at once to 60.1.
@@ -133,12 +133,25 @@ class TimerRules(unittest.TestCase):
 
     def test_eye_off(self):
         got = run_until(timers(eye_mode="off", rng=FakeRng(True)), 0, 101 * MIN)
-        self.assertEqual([k for _, k, _ in got], ["break", "break", "break"])
+        self.assertEqual([k for _, k, _ in got], ["break"] * 4)
 
-    def test_once_then_full_interval(self):
+    def test_once_keeps_the_rhythm(self):
+        # ignoring a reminder doesn't push the next ones back: rounds at 45, 90, 135
         got = run_until(timers(eye_mode="off"), 0, 150 * MIN)
-        self.assertEqual([m for m, *_ in got], [45.0, 55.0, 100.0, 110.0])
-        self.assertEqual([f for *_, f in got], [False, True, False, True])
+        self.assertEqual([m for m, *_ in got], [45.0, 55.0, 90.0, 100.0, 135.0, 145.0])
+        self.assertEqual([f for *_, f in got], [False, True] * 3)
+
+    def test_late_reminder_starts_the_round_when_it_came(self):
+        # a reminder held back (e.g. a stale break screen) doesn't cause catch-up reminders after it
+        t = timers(eye_mode="off")
+        self.assertEqual(t.due(125 * MIN), [{"kind": "break", "followup": False}])
+        got = run_until(t, 126 * MIN, 200 * MIN)
+        self.assertEqual([m for m, *_ in got], [135.0, 170.0, 180.0])
+
+    def test_follow_up_gap_with_the_shortest_interval(self):
+        # 15-min rounds: the next round would be at 30, only 5 after the follow-up at 25 -> 35
+        got = run_until(timers(eye_mode="off", interval_min=15), 0, 40 * MIN)
+        self.assertEqual([m for m, *_ in got], [15.0, 25.0, 35.0])
 
     def test_repeat_off_one_per_interval(self):
         got = run_until(timers(eye_mode="off", repeat="off"), 0, 140 * MIN)
@@ -181,7 +194,7 @@ class TimerRules(unittest.TestCase):
         t.snooze(46 * MIN, 15)                               # -> 61, and it counts as the follow-up
         got = run_until(t, 47 * MIN, 120 * MIN)
         self.assertEqual(got[0], (61.0, "break", True))
-        self.assertEqual(got[1][0], 106.0)                   # then a full interval
+        self.assertEqual(got[1][0], 90.0)                    # the next round still counts from 45
 
     def test_interval_change_before_reminder_reschedules_from_period_start(self):
         t = timers()
@@ -207,6 +220,11 @@ class TimerRules(unittest.TestCase):
         run_until(t, 0, 46 * MIN)
         copy = main.Timers(t.settings, 46 * MIN, t.saved(), rng=FakeRng(True))
         self.assertEqual(copy.saved(), t.saved())
+
+    def test_state_saved_before_round_start_existed_still_loads(self):
+        t = timers()
+        old = {k: v for k, v in t.saved().items() if k != "round_start"}
+        self.assertEqual(main.Timers(t.settings, 10 * MIN, old).round_start, t.period_start)
 
     def test_clean_setting_clamps_and_rejects(self):
         self.assertEqual(main.clean_setting("interval_min", 120), 60)   # the healthy maximum

@@ -7,6 +7,9 @@ What it does
     `break_min` (default 4) minutes. The "repeat" setting decides what happens when it is ignored:
     "off" = next reminder after a full interval, "once" (default) = one follow-up after
     FOLLOW_UP_MIN, then a full interval, "until_break" = a follow-up every FOLLOW_UP_MIN.
+    The rounds keep their rhythm: the next round counts from the ignored round's first reminder, not
+    from its follow-up (45 → 55 → 90 → 100, not 45 → 55 → 100), so ignoring a reminder never pushes
+    the later ones back; it comes at least FOLLOW_UP_MIN after the follow-up. Snoozing does push it.
   - Eye break, "look at something far away for 20 seconds". `eye_mode`:
     "sometimes" (default): about every other reminder period (SOMETIMES_CHANCE) gets one eye break,
       at a random moment between EYE_QUIET_START_MIN after the period began and EYE_QUIET_MIN
@@ -150,6 +153,7 @@ class Timers:
         if saved:
             self.cycle_start = saved["cycle_start"]
             self.period_start = saved.get("period_start", self.cycle_start)
+            self.round_start = saved.get("round_start", self.period_start)
             self.main_due = saved["main_due"]
             self.eye_anchor = saved["eye_anchor"]
             self.eye_next = saved.get("eye_next")
@@ -164,6 +168,7 @@ class Timers:
     def start_cycle(self, now: float):
         """A fresh stretch of play begins (after a break, or on first start)."""
         self.cycle_start = now
+        self.round_start = now              # the current round's full interval counts from here
         self.main_due = now + self.settings["interval_min"] * 60
         self.fired = 0                      # break reminders since the last full interval
         self.break_pending = False          # a break reminder was shown and no break taken yet
@@ -202,13 +207,15 @@ class Timers:
         s = self.settings
         if now >= self.main_due:
             followup = self.fired > 0
+            if not followup:
+                self.round_start = now      # the next round counts from here, not from the follow-up
             self.fired += 1
             self.break_pending = True
             self.last_reminder = now
             if s["repeat"] == "until_break" or (s["repeat"] == "once" and self.fired == 1):
                 self.main_due = now + FOLLOW_UP_MIN * 60
             else:
-                self.main_due = now + s["interval_min"] * 60
+                self.main_due = max(self.round_start + s["interval_min"] * 60, now + FOLLOW_UP_MIN * 60)
                 self.fired = 0
                 self._new_period(now)
             return [{"kind": "break", "followup": followup}]
@@ -246,7 +253,7 @@ class Timers:
 
     def settings_changed(self, key: str, now: float):
         if key == "interval_min" and self.fired == 0:
-            self.main_due = self.period_start + self.settings["interval_min"] * 60  # may be due at once
+            self.main_due = self.round_start + self.settings["interval_min"] * 60  # may be due at once
             self._plan_sometimes(now)
         elif key == "eye_mode":
             self.eye_anchor = now
@@ -256,6 +263,7 @@ class Timers:
         """Testing: behave as if `seconds` more had been played (everything comes `seconds` sooner)."""
         self.cycle_start -= seconds
         self.period_start -= seconds
+        self.round_start -= seconds
         self.main_due -= seconds
         self.eye_anchor -= seconds
         if self.eye_next is not None:
@@ -264,7 +272,8 @@ class Timers:
             self.last_reminder -= seconds
 
     def saved(self) -> dict:
-        return {"cycle_start": self.cycle_start, "period_start": self.period_start, "main_due": self.main_due,
+        return {"cycle_start": self.cycle_start, "period_start": self.period_start,
+                "round_start": self.round_start, "main_due": self.main_due,
                 "eye_anchor": self.eye_anchor, "eye_next": self.eye_next, "last_reminder": self.last_reminder,
                 "fired": self.fired, "break_pending": self.break_pending, "last_break": self.last_break}
 
