@@ -30,7 +30,9 @@
  *
  * Leaving early is not a break, and the reminders carry on as if the reminder had been ignored. A short,
  * silent toast says when the next one comes ("Break skipped. Next reminder in 10 min."), so that isn't a
- * surprise — unless it is overdue and comes right away anyway.
+ * surprise. A reminder that came due while the screen was open is answered by leaving it (the backend
+ * moves on past it), so the toast names the one after; should one still be due within seconds, the
+ * toast is left out, as the reminder itself appears.
  *
  * The screen should stand complete in its first frame — countdown, tip and all — instead of filling in
  * piece by piece: whoever opens it passes what is already known (the settings, the current network for

@@ -255,9 +255,14 @@ class Timers:
             return True
         return False
 
-    def skip_break(self):
+    def skip_break(self, now: float):
         """The break screen was left early: not a break, but the reminder is answered (no reopening
-        on the next Steam button press); the repeat setting decides when the next reminder comes."""
+        on the next Steam button press); the repeat setting decides when the next reminder comes.
+        A reminder that came due while the break screen was open is answered with it: the schedule
+        moves on past it as if it had been shown, so it doesn't pop up right after the screen was
+        dismissed (with no game running it would reopen the screen at once)."""
+        if now >= self.main_due:
+            self.due(now)
         self.break_pending = False
 
     def snooze(self, now: float, minutes: int):
@@ -832,7 +837,7 @@ class Plugin:
             self.timers.take_break(now)
             decky.logger.info("break screen finished after %.1f min — break taken, timers restart", minutes)
         else:
-            self.timers.skip_break()
+            self.timers.skip_break(now)
             decky.logger.info("break screen left early after %.1f min%s — not a break", minutes,
                               f" ({how})" if how else "")
         self._save_state()

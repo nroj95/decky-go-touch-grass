@@ -557,6 +557,31 @@ class PluginScenarios(unittest.IsolatedAsyncioTestCase):
         await self.step(1)
         self.assertFalse(self.audio.streams[again]["mute"])
 
+    async def test_reminder_due_while_on_the_break_screen_is_answered_by_leaving_it(self):
+        await self.plugin.set_setting("eye_mode", "off")
+        await self.play_minutes(46)                          # reminder at 45, follow-up planned at 55
+        await self.plugin.start_break()
+        await self.play_minutes(12)                          # lingering: the follow-up came due at 55
+        state = await self.plugin.end_break(False)           # left early at 58
+        self.assertFalse(state["break_pending"])
+        # the follow-up is passed over; the next round keeps its rhythm: 45 min after the first reminder
+        self.assertAlmostEqual(state["main_due"] - self.sys.wall, (90 - 58) * MIN, delta=5)
+        await self.play_minutes(5)
+        self.assertEqual(self.reminders(), [("break", False)])   # nothing popped up after leaving
+        await self.play_minutes(28)                          # 91 min: the next round's reminder
+        self.assertEqual(self.reminders(), [("break", False), ("break", False)])
+
+    async def test_first_reminder_due_while_on_the_break_screen_is_answered_too(self):
+        await self.plugin.set_setting("eye_mode", "off")
+        await self.play_minutes(44)
+        await self.plugin.start_break()                      # "Start break now", a minute before the reminder
+        await self.play_minutes(3)                           # 47: the reminder came due at 45
+        state = await self.plugin.end_break(False)
+        self.assertFalse(state["break_pending"])
+        self.assertAlmostEqual(state["main_due"] - self.sys.wall, 10 * MIN, delta=5)  # its follow-up
+        await self.play_minutes(11)
+        self.assertEqual(self.reminders(), [("break", True)])
+
     async def test_stale_break_screen_lets_reminders_resume(self):
         await self.plugin.set_setting("eye_mode", "off")
         await self.plugin.start_break()                      # and the frontend never reports the end
