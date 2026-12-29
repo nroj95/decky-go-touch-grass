@@ -484,6 +484,37 @@ class PluginScenarios(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.sound.leftovers, set())
         self.assertEqual(json.load(open(main.MUTED_FILE)), [])
 
+    async def test_mute_by_someone_else_right_after_the_break_is_left_alone(self):
+        game = self.audio.play("application.name=RetroArch")
+        await self.plugin.start_break()
+        await self.plugin.end_break(False)
+        self.audio.set_stream_mute(game, True)       # e.g. another plugin, for a menu opened at once
+        await self.play_minutes(0.2)                 # our own unmute isn't "saved" yet: still a left-over
+        self.assertTrue(self.audio.streams[game]["mute"])
+
+    async def test_stale_left_over_does_not_undo_a_later_mute_by_someone_else(self):
+        game = self.audio.play("application.name=RetroArch")
+        await self.plugin.start_break()
+        del self.audio.streams[game]                 # quit during the break: a left-over stays
+        await self.plugin.end_break(False)
+        self.audio.saved["application.name=RetroArch"] = True
+        again = self.audio.play("application.name=RetroArch", mute=False)  # starts unmuted all the same
+        self.plugin.settle_at = self.sys.mono
+        await self.play_minutes(0.2)                 # seen unmuted for a while: cleared
+        self.audio.streams[again]["mute"] = True     # now another plugin mutes it for a menu
+        self.plugin.settle_at = self.sys.mono
+        await self.play_minutes(0.2)
+        self.assertTrue(self.audio.streams[again]["mute"])
+
+    async def test_stream_muted_before_the_break_is_never_unmuted(self):
+        ours = self.audio.play("media.name=Playback Stream")
+        theirs = self.audio.play("media.name=Playback Stream", mute=True)  # same identity, muted by the user
+        await self.plugin.start_break()
+        await self.plugin.end_break(False)
+        await self.play_minutes(0.2)
+        self.assertFalse(self.audio.streams[ours]["mute"])
+        self.assertTrue(self.audio.streams[theirs]["mute"])
+
     async def test_break_mutes_nothing_when_switched_off(self):
         await self.plugin.set_setting("mute_others", False)
         game = self.audio.play("application.name=RetroArch")

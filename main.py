@@ -58,10 +58,12 @@ Files in DECKY_PLUGIN_SETTINGS_DIR: settings.json (user settings), state.json (t
 """
 import asyncio
 import base64
+import ctypes
 import json
 import os
 import random
 import re
+import signal
 import subprocess
 import time
 import urllib.request
@@ -355,10 +357,18 @@ def saved_mute(identity: str) -> bool | None:
     return None
 
 
+def _end_with_plugin():
+    """Runs in a child process before it starts: have the kernel end it when the plugin's process goes
+    (prctl PR_SET_PDEATHSIG). Decky stops a plugin's process without waiting for its tasks to clean up,
+    which would leave a long-running child like `pactl subscribe` behind on every reload."""
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+
+
 async def stream_events():
     """Yields whenever a playing stream appears or changes (`pactl subscribe`), until closed."""
     proc = await asyncio.create_subprocess_exec(
-        "pactl", "subscribe", env=HOST_ENV, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        "pactl", "subscribe", env=HOST_ENV, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        preexec_fn=_end_with_plugin)
     try:
         async for line in proc.stdout:
             if b"on sink-input" in line and (b"'new'" in line or b"'change'" in line):
@@ -376,15 +386,22 @@ class OtherSound:
     so a game that is quit during the break (or whose quitting opened the break screen) would start muted
     from then on. So the identities of the muted streams are written to `path` before muting ("left-overs"),
     and settle() — run a moment after the break, when the plugin loads, and whenever a stream appears while
-    left-overs exist — unmutes a stream that came back muted under such an identity, once, and forgets the
-    identities WirePlumber no longer has saved as muted. Streams that were muted already are never touched.
+    left-overs exist — unmutes a stream that came back muted under such an identity, and forgets the
+    identities WirePlumber no longer has saved as muted.
+
+    A saved mute is restored right when a stream starts, so only a stream's start is looked at. A stream
+    is "cleared" — never unmuted by settle() any more — once it was unmuted here, was muted already when a
+    break began, or has been seen unmuted for a few seconds: muted after that, it was muted by someone
+    else (the user, or another plugin that mutes the game while a menu is open), whose mute is not ours
+    to undo.
     """
 
     def __init__(self, path: str):
         self.path = path
         self.active = False                     # a break is on: mute() keeps muting what starts to play
         self.muted: dict[int, str | None] = {}  # stream index -> identity, muted for the break that is on
-        self.fixed: set[int] = set()            # streams a left-over mute was taken off (once each)
+        self.cleared: set[int] = set()          # streams whose mute, if any, is someone else's (see above)
+        self.seen: dict[int, float] = {}        # not cleared yet: stream index -> when first seen unmuted
         try:
             with open(path) as f:
                 self.leftovers = {str(identity) for identity in json.load(f)}
@@ -403,7 +420,9 @@ class OtherSound:
     def mute(self):
         """Mute what is playing now; called again while the break lasts, for sound that starts meanwhile."""
         self.active = True
-        streams = [s for s in other_streams() if not s["mute"] and s["index"] not in self.muted]
+        playing = other_streams()
+        self.cleared |= {s["index"] for s in playing if s["mute"] and s["index"] not in self.muted}
+        streams = [s for s in playing if not s["mute"] and s["index"] not in self.muted]
         if not streams:
             return
         # saved before muting, so a crash right after can't leave an unknown mute behind
@@ -422,6 +441,7 @@ class OtherSound:
         for index in self.muted:
             try:
                 set_stream_mute(index, False)
+                self.cleared.add(index)
             except Exception:                   # it ended meanwhile: its saved mute stays, see settle()
                 pass
         if self.muted:
@@ -429,18 +449,30 @@ class OtherSound:
         self.muted = {}
 
     def settle(self) -> bool:
-        """Outside a break: take left-over mutes off streams that came back with one, and forget the
-        left-overs WirePlumber no longer has saved as muted. True if a stream was unmuted (its saved state
-        follows a moment later: settle again then)."""
+        """Outside a break: take left-over mutes off streams that started with one, and forget the
+        left-overs WirePlumber no longer has saved as muted. True if it should run again in a moment (a
+        stream was unmuted and its saved state follows, or a stream isn't cleared yet)."""
         if self.active or not self.leftovers:
             return False
-        unmuted = False
-        for stream in other_streams():
-            if stream["mute"] and stream["identity"] in self.leftovers and stream["index"] not in self.fixed:
-                set_stream_mute(stream["index"], False)
-                self.fixed.add(stream["index"])
-                unmuted = True
-                decky.logger.info("unmuted a left-over mute: stream %s (%s)", stream["index"], stream["identity"])
+        again, now = False, clocks()[1]
+        streams = other_streams()
+        playing = {stream["index"] for stream in streams}
+        self.cleared &= playing                              # forget the ones that ended
+        self.seen = {index: at for index, at in self.seen.items() if index in playing}
+        for stream in streams:
+            index = stream["index"]
+            if index in self.cleared:
+                continue
+            if stream["mute"]:
+                if stream["identity"] in self.leftovers:
+                    set_stream_mute(index, False)
+                    self.cleared.add(index)
+                    again = True
+                    decky.logger.info("unmuted a left-over mute: stream %s (%s)", index, stream["identity"])
+            elif now - self.seen.setdefault(index, now) >= SAVED_MUTE_CHECK_SEC:
+                self.cleared.add(index)
+            else:
+                again = True
         still = set()
         for identity in self.leftovers:
             try:
@@ -451,7 +483,7 @@ class OtherSound:
         if still:
             decky.logger.info("still saved as muted, unmuting when they play again: %s", sorted(still))
         self._set_leftovers(still)
-        return unmuted
+        return again and bool(still)
 
 
 # --- system probes ------------------------------------------------------------------------------
@@ -518,6 +550,7 @@ class Plugin:
     async def _unload(self):
         self.loop_task.cancel()
         self.watch_task.cancel()
+        await asyncio.gather(self.loop_task, self.watch_task, return_exceptions=True)  # let them clean up
         try:
             self.sound.unmute()
         except Exception:
