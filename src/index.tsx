@@ -162,6 +162,19 @@ function inMinutes(epochSec: number): string {
 }
 
 /**
+ * A label from Steam's own settings pages, in Steam's language, so a note can name a switch the way the
+ * user sees it there. `english` is used if Steam doesn't know the token (any more).
+ */
+function steamLabel(token: string, english: string): string {
+  try {
+    const text = (window as any).LocalizationManager?.LocalizeString?.(`#${token}`);
+    return typeof text === "string" && text ? text : english;
+  } catch {
+    return english;
+  }
+}
+
+/**
  * The ways to take a break, as the panel lists them under "Break length": what the user can do, with
  * the numbers of their settings — not how the plugin notices it. `note` is a warning when Steam's
  * screensaver settings rule one of the ways out.
@@ -172,7 +185,9 @@ function breakWays(st: State, breakMin: number): { ways: string[]; note: string 
   const delay = st.screensaver_delay_sec; // null: Steam's settings not read yet
   const power = st.on_ac ? "plugged in" : "on battery";
   if (delay === 0) {
-    note = `Steam's screensaver is off (${power}), so leaving the device untouched isn't noticed. Turn it on in Steam's settings.`;
+    const label = steamLabel("Settings_System_Idle_Screensaver_Label", "Start screensaver after");
+    const page = steamLabel("Settings_Page_Power", "Power");
+    note = `Steam's screensaver is off (${power}), so leaving the device untouched isn't noticed. Set "${label}" in Steam's ${page} settings.`;
   } else if (delay !== null) {
     // away time counts from the last touch, but is only noticed once the screensaver has started
     ways.push(
@@ -180,8 +195,11 @@ function breakWays(st: State, breakMin: number): { ways: string[]; note: string 
         ? `Leaving it untouched until the screensaver starts (${Math.round(delay / 60)} min ${power})`
         : `Leaving it untouched for ${breakMin} min`,
     );
-    if (st.screensaver_in_game === false)
-      note = "Steam's screensaver is set not to run during games, so in a game only sleep counts.";
+    if (st.screensaver_in_game === false) {
+      const label = steamLabel("Settings_Customization_Screensaver_WhileInGame", "Show screensavers when playing a game");
+      const page = steamLabel("Settings_Page_Customization", "Customization");
+      note = `"${label}" is off in Steam's ${page} settings, so in a game only sleep counts.`;
+    }
   }
   ways.push("Finishing the break screen's countdown");
   return { ways, note };
