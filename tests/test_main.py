@@ -259,6 +259,39 @@ class TimerRules(unittest.TestCase):
         self.assertIsNone(main.parse_active_network(""))
 
 
+class FakeAudio:
+    """Stands in for PipeWire and WirePlumber: the other apps' streams, and the saved mute per identity
+    (saved on every change of a live stream, restored on a new stream of that identity)."""
+
+    def __init__(self):
+        self.streams: dict[int, dict] = {}                   # index -> {"mute", "identity"}
+        self.saved: dict[str, bool] = {}
+        self.next_index = 100
+
+    def play(self, identity, mute=None) -> int:
+        self.next_index += 1
+        self.streams[self.next_index] = {"mute": self.saved.get(identity, False) if mute is None else mute,
+                                         "identity": identity}
+        return self.next_index
+
+    def other_streams(self):
+        return [{"index": i, **s} for i, s in self.streams.items()]
+
+    def set_stream_mute(self, index, mute):
+        if index not in self.streams:
+            raise RuntimeError("no such stream")
+        self.streams[index]["mute"] = mute
+        if self.streams[index]["identity"]:
+            self.saved[self.streams[index]["identity"]] = mute
+
+    def saved_mute(self, identity):
+        return self.saved.get(identity)
+
+    async def stream_events(self):                            # no events unless a test sends one
+        await asyncio.Event().wait()
+        yield None
+
+
 class FakeSystem:
     """Drives Plugin._loop: fake clocks (with suspends), fake screensaver, fake power source."""
 
@@ -291,6 +324,9 @@ class PluginScenarios(unittest.IsolatedAsyncioTestCase):
         main.time.time = lambda: sysm.wall
         main.screensaver_running = lambda: sysm.screensaver
         main.on_ac_power = lambda: sysm.ac
+        self.audio = audio = FakeAudio()
+        main.other_streams, main.set_stream_mute = audio.other_streams, audio.set_stream_mute
+        main.saved_mute, main.stream_events = audio.saved_mute, audio.stream_events
         self.plugin = main.Plugin()
         self.ticks = asyncio.Queue()
 
@@ -304,6 +340,7 @@ class PluginScenarios(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.plugin.loop_task.cancel()
+        self.plugin.watch_task.cancel()
         main.asyncio.sleep = _REAL_SLEEP
 
     async def step(self, seconds=1.0, suspend=0.0):
@@ -418,15 +455,76 @@ class PluginScenarios(unittest.IsolatedAsyncioTestCase):
         await self.plugin.set_setting("eye_mode", "off")
         await self.play_minutes(46)                          # reminder at 45, follow-up planned at 55
         due = self.plugin.timers.main_due
-        await self.plugin.start_break()
+        await self.plugin.start_break("Steam button")
         await self.play_minutes(1)
-        await self.plugin.end_break(False)
+        await self.plugin.end_break(False, "left the page")
         t = self.plugin.timers
         self.assertFalse(t.break_pending)                    # Steam button won't reopen it
         self.assertIsNone(t.last_break)
         self.assertEqual(t.main_due, due)                    # the follow-up still comes
         await self.play_minutes(9)
         self.assertEqual(self.reminders(), [("break", False), ("break", True)])
+        log = " ".join(decky.logger.lines)
+        self.assertIn("break screen opened (Steam button)", log)
+        self.assertIn("left early after 1.0 min (left the page)", log)
+
+    async def test_break_mutes_other_sound_and_gives_it_back(self):
+        game = self.audio.play("application.name=RetroArch")
+        own = self.audio.play("application.name=Firefox", mute=True)     # muted by the user: not ours
+        await self.plugin.start_break()
+        self.assertTrue(self.audio.streams[game]["mute"])
+        late = self.audio.play("media.name=Playback Stream")             # starts to play during the break
+        await self.step(2)
+        self.assertTrue(self.audio.streams[late]["mute"])
+        await self.plugin.end_break(False)
+        self.assertFalse(self.audio.streams[game]["mute"])
+        self.assertFalse(self.audio.streams[late]["mute"])
+        self.assertTrue(self.audio.streams[own]["mute"])                 # still as the user left it
+        await self.play_minutes(0.1)                                     # WirePlumber saved the unmutes
+        self.assertEqual(self.plugin.sound.leftovers, set())
+        self.assertEqual(json.load(open(main.MUTED_FILE)), [])
+
+    async def test_break_mutes_nothing_when_switched_off(self):
+        await self.plugin.set_setting("mute_others", False)
+        game = self.audio.play("application.name=RetroArch")
+        await self.plugin.start_break()
+        await self.step(2)
+        self.assertFalse(self.audio.streams[game]["mute"])
+        await self.plugin.set_setting("mute_others", True)               # switched on during the break
+        self.assertTrue(self.audio.streams[game]["mute"])
+        await self.plugin.set_setting("mute_others", False)
+        self.assertFalse(self.audio.streams[game]["mute"])
+
+    async def test_game_quit_while_muted_is_unmuted_when_it_plays_again(self):
+        game = self.audio.play("application.name=RetroArch")
+        await self.plugin.start_break()
+        del self.audio.streams[game]                                     # game quit during the break
+        await self.plugin.end_break(False)
+        await self.play_minutes(0.1)
+        self.assertEqual(self.plugin.sound.leftovers, {"application.name=RetroArch"})
+        self.assertEqual(json.load(open(main.MUTED_FILE)), ["application.name=RetroArch"])
+        again = self.audio.play("application.name=RetroArch")            # next start: restored muted
+        self.assertTrue(self.audio.streams[again]["mute"])
+        self.plugin.settle_at = self.sys.mono                            # what a stream event does
+        await self.step(1)
+        self.assertFalse(self.audio.streams[again]["mute"])
+        await self.play_minutes(0.1)                                     # saved as unmuted: forgotten
+        self.assertEqual(self.plugin.sound.leftovers, set())
+        self.audio.streams[again]["mute"] = True                         # muted by the user later
+        self.plugin.settle_at = self.sys.mono
+        await self.step(1)
+        self.assertTrue(self.audio.streams[again]["mute"])               # not ours any more
+
+    async def test_left_over_mute_survives_a_plugin_restart(self):
+        game = self.audio.play("application.name=RetroArch")
+        await self.plugin.start_break()
+        del self.audio.streams[game]
+        self.plugin.loop_task.cancel()                                   # plugin dies during the break
+        self.plugin.watch_task.cancel()
+        again = self.audio.play("application.name=RetroArch")
+        await self.plugin._main()
+        await self.step(1)
+        self.assertFalse(self.audio.streams[again]["mute"])
 
     async def test_stale_break_screen_lets_reminders_resume(self):
         await self.plugin.set_setting("eye_mode", "off")

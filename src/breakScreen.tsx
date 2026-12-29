@@ -28,15 +28,35 @@
  * two calls itself. The menus stay usable on the break screen, e.g. "Resume game" (which counts as
  * leaving early) or brightness in "…".
  *
+ * Leaving early is not a break, and the reminders carry on as if the reminder had been ignored. A short,
+ * silent toast says when the next one comes ("Break skipped. Next reminder in 10 min."), so that isn't a
+ * surprise — unless it is overdue and comes right away anyway.
+ *
+ * The screen should stand complete in its first frame — countdown, tip and all — instead of filling in
+ * piece by piece: whoever opens it passes what is already known (the settings, the current network for
+ * travel tips), and the portal is set up before the first paint (useLayoutEffect). Only what isn't known
+ * yet is fetched after opening, as a fallback.
+ *
  * Buttons come from SteamClient.Input.RegisterForControllerInputMessages (verified to report face buttons
  * and triggers while Steam UI has focus; the Steam and "…" buttons are not reported). A button that was
  * already held when the screen opened doesn't count (its press came before INPUT_GRACE_MS). Sticks are
  * not buttons here, so they never count.
  */
 import { Focusable, GamepadButton, Navigation } from "@decky/ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { endBreak, getCustomImage, getNetwork, getState, startBreak, type Background, type Settings } from "./backend";
+import { FaSeedling } from "react-icons/fa";
+import {
+  endBreak,
+  getCustomImage,
+  getNetwork,
+  getState,
+  startBreak,
+  type Background,
+  type Settings,
+  type State,
+} from "./backend";
+import { iconStyle, showToast } from "./toasts";
 import { travelTips } from "./travel";
 
 export const BREAK_ROUTE = "/go-touch-grass/break";
@@ -44,6 +64,8 @@ const HOLD_MS = 5000; // long enough that a break isn't ended by accident
 const INPUT_GRACE_MS = 400;
 const HINT_FOR_FIRST_BREAKS = 3;
 const DONE_SOUND = "/sounds/deck_ui_achievement_toast.wav";
+const SKIPPED_TOAST_MS = 5000; // shorter than a reminder: the user is on the way back into the game
+const SKIPPED_TOAST_MIN_SEC = 5; // a reminder due sooner than this shows up itself right away
 
 /** homeOnly: needs a room, the outdoors or space around you, so it's left out of travel tips (see travel.ts). */
 type Tip = { icon: string; text: string; homeOnly?: boolean };
@@ -82,7 +104,14 @@ const BACKGROUNDS: Record<Exclude<Background, "game" | "custom">, string> = {
 
 // --- opening and closing (one break screen at a time) ---
 const HOME = "/library/home";
-let session: { open: boolean; ended: boolean; appId: number } = { open: false, ended: true, appId: 0 };
+/** What the opener already knows, so the screen needn't fetch it (network: undefined = not known). */
+export type Known = { settings?: Settings | null; network?: string | null };
+let session: { open: boolean; ended: boolean; appId: number; known: Known } = {
+  open: false,
+  ended: true,
+  appId: 0,
+  known: {},
+};
 
 function runningAppId(): number {
   return Number((window as any).SteamUIStore?.MainRunningAppID) || 0;
@@ -101,11 +130,14 @@ function backFromBreakPage() {
   else Navigation.NavigateBack();
 }
 
-/** Open the break screen. `appId` is the game whose art "Current game" shows (the running one by default). */
-export function openBreakScreen(appId: number = runningAppId()) {
+/**
+ * Open the break screen. `appId` is the game whose art "Current game" shows (the running one by default);
+ * `how` says what opened it, for the backend's log.
+ */
+export function openBreakScreen(how: string, known: Known = {}, appId: number = runningAppId()) {
   if (session.open) return;
-  session = { open: true, ended: false, appId };
-  void startBreak();
+  session = { open: true, ended: false, appId, known };
+  void startBreak(how).catch((e) => console.error("Go Touch Grass: start_break failed", e));
   Navigation.CloseSideMenus();
   Navigation.Navigate(BREAK_ROUTE);
 }
@@ -117,14 +149,34 @@ export function isBreakScreenOpen() {
 /**
  * Leave the break screen: completed = dismissed after the countdown (a break), else left early.
  * `navigate` = false when the user already left the page some other way (e.g. Home from the Steam menu).
+ * `how` says how it was left, for the backend's log.
  */
-function leaveBreakScreen(completed: boolean, navigate = true) {
-  if (!session.ended) void endBreak(completed); // report once; leaving itself must always work
+function leaveBreakScreen(completed: boolean, how: string, navigate = true) {
+  if (!session.ended) {
+    // report once; leaving itself must always work
+    const reported = endBreak(completed, how);
+    void (completed ? reported : reported.then(showSkipped)).catch((e) =>
+      console.error("Go Touch Grass: end_break failed", e),
+    );
+  }
   session.ended = true;
   session.open = false;
   if (!navigate) return;
   backFromBreakPage();
   if (runningAppId()) (window as any).SteamUIStore.NavigateToRunningApp();
+}
+
+/** After leaving early: say when the next break reminder comes (one line: Steam cuts longer text off). */
+function showSkipped(state: State) {
+  const seconds = state.main_due - Date.now() / 1000;
+  if (seconds < SKIPPED_TOAST_MIN_SEC) return;
+  showToast({
+    title: "Go touch grass",
+    body: `Break skipped. Next reminder in ${Math.ceil(seconds / 60)} min.`,
+    logo: <FaSeedling style={iconStyle} />,
+    sound: false,
+    duration: SKIPPED_TOAST_MS,
+  });
 }
 
 // --- helpers ---
@@ -185,13 +237,20 @@ function useBackground(choice: Background | undefined, appId: number, customPath
 
 // --- the page ---
 export function BreakScreen() {
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [endAt, setEndAt] = useState<number | null>(null);
+  const [stale] = useState(() => !session.open); // mounted without an open break, e.g. from old history
+  const [known] = useState<Known>(() => (stale ? {} : session.known));
+  const openedAt = useRef(Date.now());
+  const [settings, setSettings] = useState<Settings | null>(known.settings ?? null);
+  const [endAt, setEndAt] = useState<number | null>(() =>
+    known.settings ? openedAt.current + known.settings.break_min * 60_000 : null,
+  );
   const [now, setNow] = useState(Date.now());
   const [progress, setProgress] = useState(0);
-  const [tip, setTip] = useState<Tip | null>(null); // picked once the settings are known
-  const [showHint] = useState(() => countBreakShown() <= HINT_FOR_FIRST_BREAKS);
-  const openedAt = useRef(Date.now());
+  const [tip, setTip] = useState<Tip | null>(() =>
+    // picked at once when the opener knew the settings and the network, else once they are fetched
+    known.settings && known.network !== undefined ? pickTip(travelTips(known.settings, known.network)) : null,
+  );
+  const [showHint] = useState(() => !stale && countBreakShown() <= HINT_FOR_FIRST_BREAKS);
   const held = useRef(new Set<string>()); // buttons/touch pressed after the screen opened
   const holdSince = useRef<number | null>(null);
   const soundPlayed = useRef(false);
@@ -204,10 +263,12 @@ export function BreakScreen() {
   const doneRef = useRef(false);
   doneRef.current = done;
 
-  const [stale] = useState(() => !session.open); // mounted without an open break, e.g. from old history
+  useLayoutEffect(() => {
+    // before the first paint, so Steam's own header and footer never show
+    if (!stale) setPortalTarget(anchor.current?.ownerDocument?.body ?? null);
+  }, []);
   useEffect(() => {
     if (stale) Navigation.Navigate(HOME);
-    else setPortalTarget(anchor.current?.ownerDocument?.body ?? null);
   }, []);
   const pageTree = useRef<string | null>(null); // Steam's navigation tree the page is in
   const keepFocus = () =>
@@ -228,18 +289,26 @@ export function BreakScreen() {
   }, [portalTarget]);
 
   useEffect(() => {
-    void getState().then(({ settings }) => {
-      setSettings(settings);
+    // only what the opener didn't know
+    const pickTipFor = (s: Settings) =>
       void getNetwork().then(
-        (network) => setTip(pickTip(travelTips(settings, network))),
-        () => setTip(pickTip(travelTips(settings, null))),
+        (network) => setTip(pickTip(travelTips(s, network))),
+        () => setTip(pickTip(travelTips(s, null))),
       );
-      setEndAt(openedAt.current + settings.break_min * 60_000);
-    });
+    if (stale) {
+      // leaving for the Library: nothing to show
+    } else if (!settings) {
+      void getState().then(({ settings }) => {
+        setSettings(settings);
+        setEndAt(openedAt.current + settings.break_min * 60_000);
+        pickTipFor(settings);
+      });
+    } else if (!tip) pickTipFor(settings);
     const timer = setInterval(() => setNow(Date.now()), 100);
     return () => {
       clearInterval(timer);
-      leaveBreakScreen(false, false); // left some other way (e.g. Steam menu): not a break; no-op if already left
+      // left some other way (e.g. Steam menu): not a break; no-op if already left
+      leaveBreakScreen(false, "left the page", false);
     };
   }, []);
 
@@ -254,7 +323,7 @@ export function BreakScreen() {
   // press/release from controller buttons and touch
   const press = (key: string) => {
     if (Date.now() - openedAt.current < INPUT_GRACE_MS) return; // held since before the screen opened
-    if (doneRef.current) return leaveBreakScreen(true); // countdown over: any press continues
+    if (doneRef.current) return leaveBreakScreen(true, "press after the countdown"); // countdown over: any press continues
     held.current.add(key);
     if (holdSince.current === null) holdSince.current = Date.now();
   };
@@ -278,7 +347,7 @@ export function BreakScreen() {
     const hold = setInterval(() => {
       if (holdSince.current === null || doneRef.current) return;
       const p = (Date.now() - holdSince.current) / HOLD_MS;
-      if (p >= 1) leaveBreakScreen(false);
+      if (p >= 1) leaveBreakScreen(false, "held a button or touch");
       else setProgress(p);
     }, 50);
     return () => {

@@ -44,12 +44,17 @@ The break screen (frontend) reports start_break() / end_break(completed): while 
 reminders fire; finishing it (dismissed after the countdown) is a break, and the timers restart at
 that press; leaving it early is not a break but answers the reminder (see Timers.skip_break).
 
+Quiet during the break (`mute_others`, see OtherSound): while the break screen is open, every other
+  app's sound is muted — the game's music keeps playing under the break screen otherwise — and comes back
+  when the screen is left. Steam's own sound stays on: the "break over" sound is Steam's.
+
 Callable: get_state(), set_setting(key, value), set_steam_info(info), snooze(minutes),
-  start_break(), end_break(completed), set_game_break_screen(appid, show), get_custom_image(),
+  start_break(how), end_break(completed, how), set_game_break_screen(appid, show), get_custom_image(),
   get_image_folder(appid),
   test_reminder(kind), debug_advance(minutes) (testing only: makes `minutes` of play pass at once).
 Files in DECKY_PLUGIN_SETTINGS_DIR: settings.json (user settings), state.json (timers, so a Decky
-  restart keeps the current cycle; if the plugin was gone for at least a break, a fresh cycle starts).
+  restart keeps the current cycle; if the plugin was gone for at least a break, a fresh cycle starts),
+  muted.json (whose sound a break muted and WirePlumber may still remember as muted, see OtherSound).
 """
 import asyncio
 import base64
@@ -57,6 +62,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import time
 import urllib.request
 
@@ -68,6 +74,7 @@ EYE_QUIET_START_MIN = 15        # "sometimes": no eye break this soon after a pe
 SOMETIMES_CHANCE = 0.5          # "sometimes": share of reminder periods that get an eye break
 TICK_SEC = 1.0
 SCREENSAVER_POLL_SEC = 2.0
+MUTE_POLL_SEC = 2.0             # during a break: how often sound that started meanwhile is muted too
 MIN_SUSPEND_SEC = 5.0           # shorter clock gaps are scheduling noise, not sleep
 BREAK_SCREEN_GRACE_SEC = 2 * 3600  # safety net: a break screen open this much longer than a break is stale
 SAVE_EVERY_SEC = 30.0
@@ -78,6 +85,7 @@ DEFAULT_SETTINGS = {
     "interval_min": 45, "break_min": 4, "repeat": "once", "sound_break": True,
     "eye_mode": "sometimes", "eye_interval_min": 20, "sound_eye": False,
     "sound_break_over": True, "background": "night",
+    "mute_others": True,                # games and apps are muted while the break screen is open
     "custom_image": "",                 # path of the "custom" background image
     "no_break_screen_games": [],        # app ids whose Steam button never opens the break screen
     "travel_mode": "auto",              # travel tips: off / auto (airplane mode or a travel network) / always
@@ -93,6 +101,7 @@ IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 STATE_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "state.json")
+MUTED_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "muted.json")
 NETWORK_TYPES = ("802-11-wireless", "802-3-ethernet", "bluetooth", "gsm", "cdma")  # not loopback, VPN, …
 MAX_TRAVEL_NETWORKS = 20
 
@@ -131,13 +140,16 @@ def parse_active_network(nmcli_output: str) -> str | None:
     return None
 
 
+HOST_ENV = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}  # Decky's libs break host tools
+HOST_ENV.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")          # where pactl finds PipeWire
+
+
 async def current_network() -> str | None:
     """The network the device is on now, via NetworkManager; None when offline or nmcli fails."""
-    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}  # Decky's libs break host tools
     try:
         proc = await asyncio.create_subprocess_exec(
             "nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=HOST_ENV)
         out, _ = await asyncio.wait_for(proc.communicate(), 3)
     except (OSError, asyncio.TimeoutError):
         return None
@@ -278,6 +290,170 @@ class Timers:
                 "fired": self.fired, "break_pending": self.break_pending, "last_break": self.last_break}
 
 
+# --- other apps' sound ----------------------------------------------------------------------------
+STEAM_BINARIES = ("steam", "steamwebhelper")  # Steam's own sound stays on (the "break over" sound is its)
+# WirePlumber remembers every stream's volume and mute under the stream's identity — the first of these
+# properties it has (state-stream.lua, formKey) — and puts them back on the next stream with that identity.
+WIREPLUMBER_STREAM_KEYS = ("application.id", "application.name", "media.name", "node.name")
+# ...in this file, one "<escaped key>={json}" line per identity (wp-state.c escapes the key)
+WIREPLUMBER_STREAM_STATE = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.join(decky.DECKY_USER_HOME, ".local", "state"),
+    "wireplumber", "stream-properties")
+# WirePlumber saves a changed mute a moment after the change; a stream that ends in between keeps the old one.
+SAVED_MUTE_CHECK_SEC = 3.0
+
+
+def pactl(*args: str) -> str:
+    return subprocess.run(["pactl", *args], env=HOST_ENV, capture_output=True, text=True,
+                          timeout=3, check=True).stdout
+
+
+def stream_identity(props: dict) -> str | None:
+    """A stream's identity as WirePlumber saves its mute under, e.g. "application.name=RetroArch"."""
+    return next((f"{key}={props[key]}" for key in WIREPLUMBER_STREAM_KEYS if props.get(key)), None)
+
+
+def other_streams() -> list[dict]:
+    """The playing streams (PipeWire/Pulse sink-inputs) of everything but Steam — games, emulators,
+    browsers, video players — as {"index", "mute", "identity"}. Left out: Steam's own sound, and the
+    output of an effect or loopback (e.g. an equalizer all sound passes through): muting that would
+    mute Steam too."""
+    # native PipeWire streams carry no process properties themselves; their client does
+    clients = {str(c.get("index")): c.get("properties", {}) for c in json.loads(pactl("-f", "json", "list", "clients"))}
+    streams = []
+    for stream in json.loads(pactl("-f", "json", "list", "sink-inputs")):
+        props = stream.get("properties", {})
+        if props.get("node.virtual") == "true" or props.get("node.link-group"):
+            continue
+        binary = (props.get("application.process.binary")
+                  or clients.get(str(stream.get("client")), {}).get("application.process.binary"))
+        if binary in STEAM_BINARIES:
+            continue
+        streams.append({"index": stream["index"], "mute": bool(stream.get("mute")),
+                        "identity": stream_identity(props)})
+    return streams
+
+
+def set_stream_mute(index: int, mute: bool):
+    pactl("set-sink-input-mute", str(index), "1" if mute else "0")
+
+
+def saved_mute(identity: str) -> bool | None:
+    """WirePlumber's saved mute for an output stream's identity; None if it has saved none.
+    Raises OSError if its state can't be read."""
+    prop, _, value = identity.partition("=")
+    key = f"Output/Audio:{prop}:{value}"
+    for char, escaped in (("\\", "\\\\"), (" ", "\\s"), ("=", "\\e"), ("[", "\\o"), ("]", "\\c")):
+        key = key.replace(char, escaped)
+    with open(WIREPLUMBER_STREAM_STATE) as f:
+        for line in f:
+            if line.startswith(key + "="):
+                try:
+                    return bool(json.loads(line[len(key) + 1:]).get("mute"))
+                except (ValueError, AttributeError):
+                    return None
+    return None
+
+
+async def stream_events():
+    """Yields whenever a playing stream appears or changes (`pactl subscribe`), until closed."""
+    proc = await asyncio.create_subprocess_exec(
+        "pactl", "subscribe", env=HOST_ENV, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        async for line in proc.stdout:
+            if b"on sink-input" in line and (b"'new'" in line or b"'change'" in line):
+                yield None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+
+
+class OtherSound:
+    """Mutes every other app's sound for a break and gives it back afterwards — also to an app that ended
+    while it was muted.
+
+    That last part needs care: WirePlumber saves a stream's mute and restores it on the app's next stream,
+    so a game that is quit during the break (or whose quitting opened the break screen) would start muted
+    from then on. So the identities of the muted streams are written to `path` before muting ("left-overs"),
+    and settle() — run a moment after the break, when the plugin loads, and whenever a stream appears while
+    left-overs exist — unmutes a stream that came back muted under such an identity, once, and forgets the
+    identities WirePlumber no longer has saved as muted. Streams that were muted already are never touched.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self.active = False                     # a break is on: mute() keeps muting what starts to play
+        self.muted: dict[int, str | None] = {}  # stream index -> identity, muted for the break that is on
+        self.fixed: set[int] = set()            # streams a left-over mute was taken off (once each)
+        try:
+            with open(path) as f:
+                self.leftovers = {str(identity) for identity in json.load(f)}
+        except (OSError, ValueError, TypeError):
+            self.leftovers: set[str] = set()
+
+    def _set_leftovers(self, identities: set[str]):
+        if identities == self.leftovers:
+            return
+        self.leftovers = identities
+        try:
+            Plugin._write_json(self.path, sorted(identities))
+        except OSError:
+            decky.logger.exception("saving muted.json failed")
+
+    def mute(self):
+        """Mute what is playing now; called again while the break lasts, for sound that starts meanwhile."""
+        self.active = True
+        streams = [s for s in other_streams() if not s["mute"] and s["index"] not in self.muted]
+        if not streams:
+            return
+        # saved before muting, so a crash right after can't leave an unknown mute behind
+        self._set_leftovers(self.leftovers | ({s["identity"] for s in streams} - {None}))
+        for stream in streams:
+            try:
+                set_stream_mute(stream["index"], True)
+            except Exception:                   # it ended meanwhile
+                continue
+            self.muted[stream["index"]] = stream["identity"]
+        decky.logger.info("muted for the break: streams %s", sorted(self.muted))
+
+    def unmute(self):
+        """The break screen is gone: unmute exactly what mute() muted."""
+        self.active = False
+        for index in self.muted:
+            try:
+                set_stream_mute(index, False)
+            except Exception:                   # it ended meanwhile: its saved mute stays, see settle()
+                pass
+        if self.muted:
+            decky.logger.info("unmuted after the break: streams %s", sorted(self.muted))
+        self.muted = {}
+
+    def settle(self) -> bool:
+        """Outside a break: take left-over mutes off streams that came back with one, and forget the
+        left-overs WirePlumber no longer has saved as muted. True if a stream was unmuted (its saved state
+        follows a moment later: settle again then)."""
+        if self.active or not self.leftovers:
+            return False
+        unmuted = False
+        for stream in other_streams():
+            if stream["mute"] and stream["identity"] in self.leftovers and stream["index"] not in self.fixed:
+                set_stream_mute(stream["index"], False)
+                self.fixed.add(stream["index"])
+                unmuted = True
+                decky.logger.info("unmuted a left-over mute: stream %s (%s)", stream["index"], stream["identity"])
+        still = set()
+        for identity in self.leftovers:
+            try:
+                if saved_mute(identity):
+                    still.add(identity)
+            except OSError:                     # can't tell: keep it
+                still.add(identity)
+        if still:
+            decky.logger.info("still saved as muted, unmuting when they play again: %s", sorted(still))
+        self._set_leftovers(still)
+        return unmuted
+
+
 # --- system probes ------------------------------------------------------------------------------
 def on_ac_power() -> bool:
     """True when a mains supply (charger) is online."""
@@ -329,11 +505,66 @@ class Plugin:
         self.away_since: float | None = None      # estimated last touch while the screensaver runs
         self.break_screen_since: float | None = None  # when the break screen opened
         self.screensaver: bool | None = None
+        self.sound = OtherSound(MUTED_FILE)
+        self.sound_lock = asyncio.Lock()
+        self.have_leftovers = asyncio.Event()      # set while OtherSound has left-over mutes to watch for
+        self.settle_at: float | None = None        # monotonic time of the next OtherSound.settle()
+        if self.sound.leftovers:                   # from before a restart or crash
+            self.have_leftovers.set()
+            self.settle_at = clocks()[1]
         self.loop_task = asyncio.get_running_loop().create_task(self._loop())
+        self.watch_task = asyncio.get_running_loop().create_task(self._watch_streams())
 
     async def _unload(self):
         self.loop_task.cancel()
+        self.watch_task.cancel()
+        try:
+            self.sound.unmute()
+        except Exception:
+            decky.logger.exception("unmuting on unload failed")
         self._save_state()
+
+    # --- other apps' sound ---
+    async def _sound(self, action: str) -> bool:
+        """Run OtherSound.mute / unmute / settle off the event loop, one at a time. Never raises."""
+        async with self.sound_lock:
+            try:
+                return bool(await asyncio.to_thread(getattr(self.sound, action)))
+            except Exception:
+                decky.logger.exception("sound: %s failed", action)
+                return False
+            finally:
+                if self.sound.leftovers:
+                    self.have_leftovers.set()
+                else:
+                    self.have_leftovers.clear()
+
+    async def _unmute_after_break(self):
+        await self._sound("unmute")
+        if self.sound.leftovers:                   # WirePlumber saves the unmute a moment later
+            self.settle_at = clocks()[1] + SAVED_MUTE_CHECK_SEC
+
+    async def _watch_streams(self):
+        """While left-over mutes exist, have them settled whenever a stream appears or changes: WirePlumber
+        restores a saved mute just after a stream appears, which is a change. Nothing runs otherwise."""
+        while True:
+            await self.have_leftovers.wait()
+            try:
+                events = stream_events()
+                try:
+                    async for _ in events:
+                        if not self.have_leftovers.is_set():
+                            break
+                        if self.settle_at is None:
+                            self.settle_at = clocks()[1]
+                finally:
+                    await events.aclose()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                decky.logger.exception("watching the streams failed")
+            if self.have_leftovers.is_set():
+                await asyncio.sleep(5)             # pactl ended (e.g. PipeWire restarted): subscribe again
 
     # --- settings and state files ---
     def _load_settings(self) -> dict:
@@ -386,7 +617,7 @@ class Plugin:
 
     async def _loop(self):
         wall, mono, boot = clocks()
-        last_poll = last_save = mono
+        last_poll = last_save = last_mute = mono
         while True:
             try:
                 await asyncio.sleep(TICK_SEC)
@@ -405,6 +636,12 @@ class Plugin:
                         wall - self.break_screen_since > self.settings["break_min"] * 60 + BREAK_SCREEN_GRACE_SEC:
                     decky.logger.warning("break screen never reported its end; reminders resume")
                     self.break_screen_since = None
+                    await self._unmute_after_break()
+                if self.sound.active and mono - last_mute >= MUTE_POLL_SEC:
+                    last_mute = mono
+                    await self._sound("mute")              # sound that started during the break
+                if self.settle_at is not None and mono >= self.settle_at:
+                    self.settle_at = mono + SAVED_MUTE_CHECK_SEC if await self._sound("settle") else None
                 if self.away_since is None and self.break_screen_since is None:
                     for reminder in self.timers.due(wall):
                         await self._remind(reminder)
@@ -466,6 +703,11 @@ class Plugin:
     async def set_setting(self, key: str, value) -> dict:
         self.settings[key] = clean_setting(key, value)
         self.timers.settings_changed(key, time.time())
+        if key == "mute_others" and self.break_screen_since is not None:  # changed during a break
+            if self.settings[key]:
+                await self._sound("mute")
+            else:
+                await self._unmute_after_break()
         self._write_json(SETTINGS_FILE, self.settings)
         self._save_state()
         await decky.emit("settings", self.settings)
@@ -535,25 +777,31 @@ class Plugin:
     async def test_reminder(self, kind: str = "break"):
         await self._remind({"kind": "eye" if kind == "eye" else "break", "followup": False})
 
-    async def start_break(self) -> dict:
-        """The break screen opened (Steam button while a break was due, game exit, or "Start break now")."""
+    async def start_break(self, how: str = "") -> dict:
+        """The break screen opened (Steam button while a break was due, game exit, or "Start break now").
+        `how` names which, for the log only."""
         self.break_screen_since = time.time()
-        decky.logger.info("break screen opened")
+        decky.logger.info("break screen opened%s", f" ({how})" if how else "")
+        if self.settings["mute_others"]:
+            await self._sound("mute")
         await self._emit_state()
         return self._state()
 
-    async def end_break(self, completed: bool) -> dict:
+    async def end_break(self, completed: bool, how: str = "") -> dict:
         """The break screen closed: `completed` = dismissed after the countdown (a break, timers restart
-        now); otherwise left early (not a break, the reminder counts as answered)."""
+        now); otherwise left early (not a break, the reminder counts as answered). `how` names the way
+        it was left, for the log only."""
         now = time.time()
         minutes = (now - self.break_screen_since) / 60 if self.break_screen_since else 0
         self.break_screen_since = None
+        await self._unmute_after_break()
         if completed:
             self.timers.take_break(now)
             decky.logger.info("break screen finished after %.1f min — break taken, timers restart", minutes)
         else:
             self.timers.skip_break()
-            decky.logger.info("break screen left early after %.1f min — not a break", minutes)
+            decky.logger.info("break screen left early after %.1f min%s — not a break", minutes,
+                              f" ({how})" if how else "")
         self._save_state()
         await self._emit_state()
         return self._state()

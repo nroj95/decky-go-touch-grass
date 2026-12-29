@@ -19,7 +19,11 @@ Gentle break reminders for handheld gaming on SteamOS (Decky Loader plugin).
   when you press the Steam button while a break is due, when you quit the game, right away when no game
   is running, or with "Start break now" in the panel — never in the middle of a game and never from the
   "…" menu. Hold any button (or touch the screen) for 5 seconds to end it early; that doesn't count as a
-  break. After the countdown, the next press counts the break and takes you back to your game.
+  break, and a short toast tells you when the next reminder comes. After the countdown, the next press
+  counts the break and takes you back to your game.
+  *Quiet during the break* (on by default) mutes the game and every other app while the break screen is
+  open — music otherwise plays on under it — and gives the sound back when you leave; the "break over"
+  sound still plays. A game that is quit while muted is not left muted the next time it starts.
   Backgrounds: Night, Sunset, Forest, Ocean, the current game's art, or an image of your own.
 - **Travel tips**: in a seat on a plane, train, bus or car the break screen leaves out tips that need a
   room, going outside or space around you (no "walk to another room", no big arm stretches); what's left
@@ -33,7 +37,8 @@ Gentle break reminders for handheld gaming on SteamOS (Decky Loader plugin).
 - **"Why?"** buttons explain each kind of break in a few sentences, with the study behind it.
 
 Tested on a Lenovo Legion Go S with SteamOS 3.9.5. It relies on Steam internals (the screensaver page in
-Steam's CEF list, Steam's settings and menu stores, NavigateToRunningApp), which a Steam update could change.
+Steam's CEF list, Steam's settings and menu stores — the Steam button opens the break screen through the
+menu store's OpenSideMenu — and NavigateToRunningApp), which a Steam update could change.
 
 ## Development
 

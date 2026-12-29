@@ -18,6 +18,7 @@ export type Settings = {
   eye_interval_min: number;
   sound_eye: boolean;
   sound_break_over: boolean;
+  mute_others: boolean;
   background: Background;
   custom_image: string;
   no_break_screen_games: number[];
@@ -54,8 +55,9 @@ export const setSetting = callable<
 export const setSteamInfo = callable<[info: SteamInfo], State>("set_steam_info");
 export const snooze = callable<[minutes: number], State>("snooze");
 export const testReminder = callable<[kind: "break" | "eye"], void>("test_reminder");
-export const startBreak = callable<[], State>("start_break");
-export const endBreak = callable<[completed: boolean], State>("end_break");
+/** `how` (what opened the break screen / how it was left) is only for the backend's log. */
+export const startBreak = callable<[how: string], State>("start_break");
+export const endBreak = callable<[completed: boolean, how: string], State>("end_break");
 export const setGameBreakScreen = callable<[appid: number, show: boolean], { settings: Settings; state: State }>(
   "set_game_break_screen",
 );
