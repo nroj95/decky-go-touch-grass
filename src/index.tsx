@@ -12,7 +12,7 @@
  *   up ahead while a break is due, so the screen shows complete at once;
  * - renders the panel: what's next, snooze, start a break, the running game's break-screen exception, the
  *   settings (incl. a custom background image via Decky's file picker), "Why?" notes with their sources, and
- *   how breaks are detected.
+ *   what counts as a break.
  * The "…" Quick Access menu never opens the break screen (people open it mid-match for brightness etc.).
  */
 import {
@@ -161,23 +161,30 @@ function inMinutes(epochSec: number): string {
   return m <= 0 ? "now" : m === 1 ? "in 1 min" : `in ${m} min`;
 }
 
-/** How breaks are detected, in two parts: the rule (break length) and how it's noticed (screensaver delay). */
-function detectionText(st: State, breakMin: number): { rule: string; how: string; warn: boolean } {
-  const rule = `A break counts when you're away at least ${breakMin} min.`;
-  const delay = st.screensaver_delay_sec;
-  if (delay === null) return { rule, how: "Reading Steam's screensaver settings…", warn: false };
+/**
+ * The ways to take a break, as the panel lists them under "Break length": what the user can do, with
+ * the numbers of their settings — not how the plugin notices it. `note` is a warning when Steam's
+ * screensaver settings rule one of the ways out.
+ */
+function breakWays(st: State, breakMin: number): { ways: string[]; note: string | null } {
+  const ways = [`Sleep or power off for at least ${breakMin} min`];
+  let note: string | null = null;
+  const delay = st.screensaver_delay_sec; // null: Steam's settings not read yet
   const power = st.on_ac ? "plugged in" : "on battery";
-  if (delay === 0)
-    return {
-      rule,
-      how: `Steam's screensaver is off (${power}), so only sleep is noticed. Turn the screensaver on in Steam's settings to detect breaks.`,
-      warn: true,
-    };
-  const delayMin = Math.round(delay / 60);
-  let how = `Noticed when Steam's screensaver starts (after ${delayMin} min without input, ${power}) or the device sleeps`;
-  how += delay > breakMin * 60 ? `, so breaks shorter than ${delayMin} min aren't counted.` : ".";
-  if (st.screensaver_in_game === false) how += " The screensaver is set not to run during games, so then only sleep counts.";
-  return { rule, how, warn: st.screensaver_in_game === false };
+  if (delay === 0) {
+    note = `Steam's screensaver is off (${power}), so leaving the device untouched isn't noticed. Turn it on in Steam's settings.`;
+  } else if (delay !== null) {
+    // away time counts from the last touch, but is only noticed once the screensaver has started
+    ways.push(
+      delay > breakMin * 60
+        ? `Leaving it untouched until the screensaver starts (${Math.round(delay / 60)} min ${power})`
+        : `Leaving it untouched for ${breakMin} min`,
+    );
+    if (st.screensaver_in_game === false)
+      note = "Steam's screensaver is set not to run during games, so in a game only sleep counts.";
+  }
+  ways.push("Finishing the break screen's countdown");
+  return { ways, note };
 }
 
 const small = { fontSize: "12px", lineHeight: "16px" };
@@ -393,7 +400,7 @@ function Content() {
     );
 
   const soon = state.break_pending || minutesUntil(state.main_due) <= SNOOZE_MIN;
-  const detection = detectionText(state, settings.break_min);
+  const breaks = breakWays(state, settings.break_min);
 
   return (
     <>
@@ -474,6 +481,19 @@ function Content() {
             valueSuffix=" min"
             onChange={change("break_min")}
           />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <div style={small}>
+            <div style={{ fontSize: "13px", lineHeight: "18px", fontWeight: 700 }}>What counts as a break</div>
+            {breaks.ways.map((way) => (
+              <div key={way} style={{ display: "flex", gap: "6px", marginTop: "3px" }}>
+                <span>•</span>
+                <span>{way}</span>
+              </div>
+            ))}
+            <div style={{ marginTop: "6px" }}>The next reminder counts from when you're back.</div>
+            {breaks.note && <div style={{ marginTop: "6px", color: "#ffc66d" }}>{breaks.note}</div>}
+          </div>
         </PanelSectionRow>
         <PanelSectionRow>
           <DropdownItem
@@ -648,21 +668,12 @@ function Content() {
         )}
       </PanelSection>
 
-      <PanelSection title="Break detection">
-        <PanelSectionRow>
-          <div style={{ fontSize: "13px", lineHeight: "18px" }}>
-            <b>{detection.rule}</b>
-            <div style={{ ...small, marginTop: "4px", color: detection.warn ? "#ffc66d" : undefined }}>{detection.how}</div>
-          </div>
-        </PanelSectionRow>
+      <PanelSection>
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={() => void testReminder("break")}>
             Show test reminder
           </ButtonItem>
         </PanelSectionRow>
-      </PanelSection>
-
-      <PanelSection>
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={showWhy}>
             Why breaks?
